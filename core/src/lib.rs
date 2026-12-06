@@ -5,6 +5,9 @@ pub mod cli;
 mod db;
 mod error;
 mod model;
+pub mod openproject;
+#[cfg(feature = "openproject")]
+pub mod openproject_http;
 pub mod previous;
 mod search;
 mod store;
@@ -13,7 +16,7 @@ mod transfer;
 pub use error::CoreError;
 pub use model::{
     Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel,
-    TaskStatus, ThemeMode,
+    TaskStatus, ThemeMode, TimeEntry, format_minutes, parse_minutes,
 };
 pub use search::SearchResults;
 pub use store::ProjectStore;

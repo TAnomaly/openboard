@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::error::CoreError;
 use crate::model::{
     Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, PinKind, Project, TaskChange, TaskItem, TaskLabel,
-    TaskStatus, suggested_key,
+    TaskStatus, TimeEntry, suggested_key,
 };
 
 type Migration = fn(&Connection) -> Result<(), CoreError>;
@@ -19,6 +19,7 @@ const MIGRATIONS: &[Migration] = &[
     add_pins,
     add_task_history,
     add_task_archive,
+    add_parents_time_and_sync,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -36,7 +37,7 @@ const LANE_COLUMNS: &str = "id, project_id, name, status, sort_order";
 const TASK_COLUMNS: &str = "t.id, t.project_id, t.lane_id, t.title, t.notes, t.status, t.priority, t.due_date, \
      t.sort_order, t.created_at, t.completed_at, t.number, \
      (SELECT group_concat(tl.label_id, ',') FROM task_label tl WHERE tl.task_id = t.id), \
-     t.kind, t.cycle_id, t.module_id, t.archived_at";
+     t.kind, t.cycle_id, t.module_id, t.archived_at, t.parent_id, t.estimate_minutes";
 
 pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
     // The app and the `openboard` command can write at once; wait for the other instead of failing.
@@ -259,6 +260,93 @@ fn add_project_themes(conn: &Connection) -> Result<(), CoreError> {
 fn add_task_archive(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch("ALTER TABLE task ADD COLUMN archived_at INTEGER;")?;
     Ok(())
+}
+
+/// Sub-items, estimates, time tracking, and what OpenProject sync needs to remember: which local
+/// project and task each remote one is, and every synced field's value at the last sync (`base`),
+/// so a later sync can tell which side changed.
+fn add_parents_time_and_sync(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        ALTER TABLE task ADD COLUMN parent_id TEXT REFERENCES task(id) ON DELETE SET NULL;
+        ALTER TABLE task ADD COLUMN estimate_minutes INTEGER;
+        CREATE INDEX task_by_parent ON task (parent_id) WHERE parent_id IS NOT NULL;
+        CREATE TABLE time_entry (
+            id          TEXT PRIMARY KEY,
+            task_id     TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+            spent_on    TEXT NOT NULL,
+            started_at  INTEGER NOT NULL,
+            minutes     INTEGER,
+            note        TEXT NOT NULL DEFAULT '',
+            remote_id   INTEGER UNIQUE
+        );
+        CREATE INDEX time_entry_by_task ON time_entry (task_id, started_at);
+        CREATE TABLE remote_project (
+            project_id  TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+            remote_id   INTEGER NOT NULL UNIQUE
+        );
+        CREATE TABLE remote_task (
+            task_id       TEXT PRIMARY KEY REFERENCES task(id) ON DELETE CASCADE,
+            remote_id     INTEGER NOT NULL UNIQUE,
+            lock_version  INTEGER NOT NULL DEFAULT 0,
+            base          TEXT NOT NULL DEFAULT '{}',
+            synced_at     INTEGER NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+const TIME_COLUMNS: &str = "id, task_id, spent_on, started_at, minutes, note, remote_id";
+
+fn time_from_row(row: &Row) -> rusqlite::Result<TimeEntry> {
+    Ok(TimeEntry {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        spent_on: row.get(2)?,
+        started_at: row.get(3)?,
+        minutes: row.get(4)?,
+        note: row.get(5)?,
+        remote_id: row.get(6)?,
+    })
+}
+
+/// A task's time, newest first; `None` gives every entry, oldest first, for export and sync.
+pub(crate) fn time_entries(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TimeEntry>, CoreError> {
+    let order = if task_id.is_some() { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT {TIME_COLUMNS} FROM time_entry WHERE ?1 IS NULL OR task_id = ?1 ORDER BY started_at {order}, id"
+    );
+    Ok(conn.prepare_cached(&sql)?.query_map([task_id], time_from_row)?.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn running_timer(conn: &Connection) -> Result<Option<TimeEntry>, CoreError> {
+    let sql = format!("SELECT {TIME_COLUMNS} FROM time_entry WHERE minutes IS NULL LIMIT 1");
+    Ok(conn.query_row(&sql, [], time_from_row).optional()?)
+}
+
+pub(crate) fn upsert_time_entry(conn: &Connection, entry: &TimeEntry) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO time_entry (id, task_id, spent_on, started_at, minutes, note, remote_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (id) DO UPDATE SET spent_on = excluded.spent_on, started_at = excluded.started_at,
+             minutes = excluded.minutes, note = excluded.note, remote_id = excluded.remote_id",
+    )?
+    .execute(params![
+        entry.id,
+        entry.task_id,
+        entry.spent_on,
+        entry.started_at,
+        entry.minutes,
+        entry.note,
+        entry.remote_id
+    ])?;
+    Ok(())
+}
+
+/// Today in the computer's time zone, `YYYY-MM-DD`.
+pub(crate) fn today(conn: &Connection) -> Result<String, CoreError> {
+    Ok(conn.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))?)
 }
 
 /// Each task keeps a list of its changes.
@@ -507,6 +595,8 @@ fn task_from_row(row: &Row) -> rusqlite::Result<TaskItem> {
         cycle_id: row.get(14)?,
         module_id: row.get(15)?,
         archived_at: row.get(16)?,
+        parent_id: row.get(17)?,
+        estimate_minutes: row.get(18)?,
     })
 }
 
@@ -856,15 +946,17 @@ pub(crate) fn task(conn: &Connection, id: &str) -> Result<TaskItem, CoreError> {
 pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO task (id, project_id, lane_id, title, notes, status, priority, due_date, sort_order,
-                           created_at, completed_at, number, kind, cycle_id, module_id, archived_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                           created_at, completed_at, number, kind, cycle_id, module_id, archived_at, parent_id,
+                           estimate_minutes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT (id) DO UPDATE SET
              project_id = excluded.project_id, lane_id = excluded.lane_id, title = excluded.title,
              notes = excluded.notes, status = excluded.status, priority = excluded.priority,
              due_date = excluded.due_date, sort_order = excluded.sort_order,
              created_at = excluded.created_at, completed_at = excluded.completed_at,
              number = excluded.number, kind = excluded.kind, cycle_id = excluded.cycle_id,
-             module_id = excluded.module_id, archived_at = excluded.archived_at",
+             module_id = excluded.module_id, archived_at = excluded.archived_at,
+             parent_id = excluded.parent_id, estimate_minutes = excluded.estimate_minutes",
     )?
     .execute(params![
         task.id,
@@ -882,7 +974,9 @@ pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), Core
         task.kind,
         task.cycle_id,
         task.module_id,
-        task.archived_at
+        task.archived_at,
+        task.parent_id,
+        task.estimate_minutes
     ])?;
     Ok(())
 }
