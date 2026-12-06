@@ -11,6 +11,7 @@ mod pages;
 mod panel;
 mod pickers;
 mod sidebar;
+mod sync;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -125,6 +126,10 @@ pub struct App {
     last_css: RefCell<String>,
     pending: Cell<bool>,
     system: Option<gio::Settings>,
+    /// OpenProject sync, when set up (`openboard op setup`).
+    pub sync: Option<Arc<sync::Sync>>,
+    /// The sync line the sidebar last showed.
+    pub sync_shown: RefCell<String>,
 }
 
 pub type A = Rc<App>;
@@ -495,6 +500,7 @@ fn build(application: &gtk::Application) {
 
     let mut state = State::default();
     load_settings(&mut state);
+    let background_sync = sync::start(store_path.clone());
     let app = Rc::new(App {
         store,
         store_path,
@@ -510,6 +516,8 @@ fn build(application: &gtk::Application) {
         last_css: RefCell::default(),
         pending: Cell::new(false),
         system,
+        sync: background_sync,
+        sync_shown: RefCell::new(String::new()),
     });
 
     if let Some(system) = &app.system {
@@ -599,6 +607,11 @@ fn build(application: &gtk::Application) {
     let ticks = Cell::new(0u32);
     glib::timeout_add_seconds_local(1, move || {
         if a.store.data_version().unwrap_or(0) != a.st.borrow().version {
+            a.refresh();
+        }
+        if let Some(sync) = &a.sync
+            && *a.sync_shown.borrow() != sync.note()
+        {
             a.refresh();
         }
         if ticks.replace(ticks.get() + 1).is_multiple_of(3600) {

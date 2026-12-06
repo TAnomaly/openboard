@@ -166,6 +166,30 @@ pub fn build(app: &A) {
         .build();
     bar.append(&scroller);
 
+    // OpenProject: when it last synced; click to sync now. Problems show in the tooltip.
+    if let Some(sync) = &app.sync
+        && !sync.note().is_empty()
+    {
+        let note = sync.note();
+        app.sync_shown.replace(note.clone());
+        let line = ui::hbox(6);
+        line.append(&ui::icon("clock"));
+        let text = ui::lbl(if note.is_empty() { "OpenProject" } else { &note }, "dim small");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        line.append(&text);
+        let detail = sync.detail();
+        let tip = if detail.is_empty() { "OpenProject · click to sync now".to_string() } else { detail };
+        let s = sync.clone();
+        let a = app.clone();
+        let b = ui::button(&line, "bare", &tip, move || {
+            s.request();
+            a.refresh();
+        });
+        b.set_margin_start(6);
+        b.set_margin_end(6);
+        bar.append(&b);
+    }
+
     // Settings, the projects, New Project.
     let bottom = ui::hbox(4);
     let a = app.clone();

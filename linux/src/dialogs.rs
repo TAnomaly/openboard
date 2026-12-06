@@ -399,7 +399,30 @@ pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
 }
 
 pub fn settings(app: &A) {
-    let (window, body) = modal(app, "Settings", 440);
+    let (window, outer) = modal(app, "Settings", 480);
+    // Two tabs: General, and API (where OpenBoard syncs to).
+    let body = ui::vbox(10);
+    let api = ui::vbox(10);
+    api.set_visible(false);
+    let tabs = ui::hbox(6);
+    let buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::default();
+    for (index, name) in ["General", "API"].into_iter().enumerate() {
+        let (general, api, all) = (body.clone(), api.clone(), buttons.clone());
+        let tab = ui::text_button(name, if index == 0 { "pill on" } else { "pill" }, move || {
+            general.set_visible(index == 0);
+            api.set_visible(index == 1);
+            for (i, b) in all.borrow().iter().enumerate() {
+                if i == index { b.add_css_class("ob-on") } else { b.remove_css_class("ob-on") }
+            }
+        });
+        tab.set_hexpand(true);
+        tabs.append(&tab);
+        buttons.borrow_mut().push(tab);
+    }
+    outer.append(&tabs);
+    outer.append(&body);
+    outer.append(&api);
+    api_tab(app, &api);
     let (appearance, accent) = {
         let s = app.st.borrow();
         (s.appearance, s.accent.clone())
@@ -698,4 +721,157 @@ pub fn palette(app: &A) {
     });
     window.add_controller(keys);
     window.present();
+}
+
+/// Settings › API: which OpenProject server to sync with, the token, the sync label, and which
+/// local project goes with which OpenProject project. All of it lives in the user's config
+/// folder (`openproject.json`, the token in its own file, mode 600), never in the data or exports.
+fn api_tab(app: &A, page: &gtk::Box) {
+    use openboard_core::openproject::Settings;
+    use openboard_core::openproject_http;
+
+    let saved = Settings::load().unwrap_or_default();
+    page.append(&ui::wrapped(
+        "OpenProject. OpenBoard takes in the open work packages assigned to you, and sends out the \
+         tasks you give the sync label in a linked project. Title, notes, status, priority, type, \
+         due date, estimate, parent, and logged time then sync both ways.",
+        "dim small",
+        60,
+    ));
+
+    let url = gtk::Entry::new();
+    url.set_text(&saved.url);
+    url.set_placeholder_text(Some("https://openproject.example.com"));
+    page.append(&field("Server", &url));
+
+    let token = gtk::PasswordEntry::new();
+    token.set_show_peek_icon(true);
+    let has_token = saved.token().is_ok();
+    token.set_placeholder_text(Some(if has_token { "Saved · paste to replace" } else { "Paste an API token" }));
+    page.append(&field("Token", &token));
+    page.append(&ui::wrapped(
+        "Make one under My account › Access tokens › API. It is kept beside the settings, readable only by you.",
+        "dim small",
+        60,
+    ));
+
+    let label = gtk::Entry::new();
+    label.set_text(if saved.label.is_empty() { "OpenProject" } else { &saved.label });
+    page.append(&field("Sync label", &label));
+
+    let status =
+        ui::wrapped(if saved.url.is_empty() { "Not set up." } else { "Saved. Test to sign in." }, "dim small", 60);
+    let actions = ui::hbox(8);
+    let (a, status_line, fields) = (app.clone(), status.clone(), (url.clone(), token.clone(), label.clone()));
+    actions.append(&ui::text_button("Save and test", "pill", move || {
+        let mut settings = Settings::load().unwrap_or_default();
+        settings.url = fields.0.text().trim().trim_end_matches('/').to_string();
+        settings.label = fields.2.text().trim().to_string();
+        if settings.label.is_empty() {
+            settings.label = "OpenProject".into();
+        }
+        let pasted = fields.1.text().trim().to_string();
+        let written = if pasted.is_empty() { Ok(()) } else { settings.save_token(&pasted) };
+        if settings.token_file.is_empty() {
+            settings.token_file = Settings::default_token_file().to_string_lossy().into_owned();
+        }
+        if let Err(error) = written.and_then(|_| settings.save()) {
+            status_line.set_text(&error.to_string());
+            return;
+        }
+        fields.1.set_text("");
+        status_line.set_text("Signing in…");
+        let (a, status_line) = (a.clone(), status_line.clone());
+        glib::spawn_future_local(async move {
+            let checked = gio::spawn_blocking(move || openproject_http::check(&settings)).await;
+            match checked {
+                Ok(Ok(name)) => {
+                    status_line.set_text(&format!("Signed in as {name}. Syncing now."));
+                    if let Some(sync) = &a.sync {
+                        sync.request();
+                    }
+                    a.refresh();
+                }
+                Ok(Err(error)) => status_line.set_text(&error.to_string()),
+                Err(_) => status_line.set_text("The check stopped unexpectedly."),
+            }
+        });
+    }));
+    let a = app.clone();
+    actions.append(&ui::text_button("Sync now", "pill", move || {
+        if let Some(sync) = &a.sync {
+            sync.request();
+        }
+        a.refresh();
+    }));
+    page.append(&actions);
+    page.append(&status);
+
+    let title = ui::lbl("Linked projects", "strong");
+    title.set_margin_top(8);
+    page.append(&title);
+    page.append(&ui::wrapped(
+        "Work packages assigned to you get a project here on their own. Link one of yours to send its labeled tasks.",
+        "dim small",
+        60,
+    ));
+    let list = ui::vbox(6);
+    page.append(&list);
+    fill_links(app, &list, &status);
+}
+
+/// One row per project: its OpenProject link, or a field to make one.
+fn fill_links(app: &A, list: &gtk::Box, status: &gtk::Label) {
+    use openboard_core::openproject::{linked_projects, unlink_project};
+    use openboard_core::openproject_http;
+
+    ui::clear(list);
+    let linked = linked_projects(&app.store).unwrap_or_default();
+    for project in app.store.projects(false).unwrap_or_default() {
+        let row = ui::hbox(8);
+        let name = ui::lbl(&format!("{}  {}", project.key, project.name), "");
+        name.set_hexpand(true);
+        name.set_halign(gtk::Align::Start);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        row.append(&name);
+        match linked.get(&project.id) {
+            Some(remote) => {
+                row.append(&ui::lbl(&format!("OpenProject #{remote}"), "dim small"));
+                let (a, l, s, pid) = (app.clone(), list.clone(), status.clone(), project.id.clone());
+                row.append(&ui::text_button("Unlink", "pill", move || {
+                    if let Err(error) = unlink_project(&a.store, &pid) {
+                        s.set_text(&error.to_string());
+                    }
+                    fill_links(&a, &l, &s);
+                }));
+            }
+            None => {
+                let target = gtk::Entry::new();
+                target.set_placeholder_text(Some("identifier or id"));
+                target.set_width_chars(14);
+                target.set_max_width_chars(14);
+                row.append(&target);
+                let (a, l, s, pid) = (app.clone(), list.clone(), status.clone(), project.id.clone());
+                row.append(&ui::text_button("Link", "pill", move || {
+                    let wanted = target.text().trim().to_string();
+                    if wanted.is_empty() {
+                        return;
+                    }
+                    s.set_text("Linking…");
+                    let (a, l, s, pid, store) = (a.clone(), l.clone(), s.clone(), pid.clone(), a.store.clone());
+                    glib::spawn_future_local(async move {
+                        let done = gio::spawn_blocking(move || openproject_http::link(&store, &pid, &wanted)).await;
+                        match done {
+                            Ok(Ok(name)) => s.set_text(&format!("Linked to {name}.")),
+                            Ok(Err(error)) => s.set_text(&error.to_string()),
+                            Err(_) => s.set_text("Linking stopped unexpectedly."),
+                        }
+                        fill_links(&a, &l, &s);
+                        a.refresh();
+                    });
+                }));
+            }
+        }
+        list.append(&row);
+    }
 }

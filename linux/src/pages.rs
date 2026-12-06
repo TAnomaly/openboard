@@ -164,6 +164,14 @@ fn chips(s: &State, task: &TaskItem) -> Vec<(gtk::Box, i32)> {
             chips.push(ui::chip(Some(ui::glyph(Glyph::Icon("cube"), 12)), &module.name, ""));
         }
     }
+    let children: Vec<&TaskItem> = s.tasks.iter().filter(|t| t.parent_id.as_ref() == Some(&task.id)).collect();
+    if !children.is_empty() {
+        let done = children.iter().filter(|t| t.status == TaskStatus::Done).count();
+        let (chip, width) =
+            ui::chip(Some(ui::glyph(Glyph::Icon("layers"), 12)), &format!("{done}/{}", children.len()), "");
+        chip.set_tooltip_text(Some("Sub-items done"));
+        chips.push((chip, width));
+    }
     if let Some(due) = task.due_date.as_ref().filter(|_| s.show[2]) {
         let class = if is_overdue(task, &ui::today()) { "overdue" } else { "" };
         chips.push(ui::chip(Some(ui::glyph(Glyph::Icon("calendar"), 12)), &ui::due_text(due), class));
