@@ -509,6 +509,8 @@ fn display_menu(app: &A, s: &State) -> gtk::MenuButton {
         .collect();
     let backlog = check(&list, "Backlog column", s.backlog_column);
     backlog.set_margin_top(8);
+    list.append(&ui::lbl("Cards", "section"));
+    let cards = picker(&list, &["Liquid Glass", "Solid"], s.solid as usize);
     list.append(&ui::lbl("Density", "section"));
     let density = picker(&list, &["Comfortable", "Compact"], s.dense as usize);
     list.append(&ui::lbl("Done lanes show", "section"));
@@ -522,15 +524,21 @@ fn display_menu(app: &A, s: &State) -> gtk::MenuButton {
     menu_of("sliders", "Display options", false, &list, move || {
         let mut flags = [true; 5];
         show.iter().zip(flags.iter_mut()).for_each(|(c, on)| *on = c.is_active());
-        let new = (flags, backlog.is_active(), density.selected() == 1, DAYS[(done.selected() as usize).min(2)]);
+        let new = (
+            flags,
+            backlog.is_active(),
+            density.selected() == 1,
+            cards.selected() == 1,
+            DAYS[(done.selected() as usize).min(2)],
+        );
         let old = {
             let s = a.st.borrow();
-            (s.show, s.backlog_column, s.dense, s.done_days)
+            (s.show, s.backlog_column, s.dense, s.solid, s.done_days)
         };
         if new != old {
             {
                 let mut s = a.st.borrow_mut();
-                (s.show, s.backlog_column, s.dense, s.done_days) = new;
+                (s.show, s.backlog_column, s.dense, s.solid, s.done_days) = new;
             }
             a.save_settings();
             a.refresh();

@@ -92,6 +92,8 @@ pub struct State {
     pub show: [bool; 5],
     pub backlog_column: bool,
     pub dense: bool,
+    /// Solid cards instead of the default glass ones, which let the theme show through, as on the Mac.
+    pub solid: bool,
     /// Done lanes show items finished in this many days; 0 shows all.
     pub done_days: i64,
     /// The app icon chosen in Settings, like `columns-dark`.
@@ -246,6 +248,11 @@ impl App {
         self.reload();
         self.restyle();
         self.sidebar.set_visible(self.st.borrow().sidebar_shown());
+        if self.st.borrow().solid {
+            self.page.remove_css_class("ob-glass");
+        } else {
+            self.page.add_css_class("ob-glass");
+        }
         if self.st.borrow().dense {
             self.page.add_css_class("ob-dense");
         } else {
@@ -260,8 +267,8 @@ impl App {
         let s = self.st.borrow();
         let show: String = s.show.iter().map(|on| if *on { '1' } else { '0' }).collect();
         let text = format!(
-            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\ndone={}\nicon={}\n",
-            s.pid, s.list, s.appearance, s.accent, s.sidebar, s.backlog_column, s.dense, s.done_days, s.icon
+            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\n",
+            s.pid, s.list, s.appearance, s.accent, s.sidebar, s.backlog_column, s.dense, s.solid, s.done_days, s.icon
         );
         let path = settings_path();
         if let Some(folder) = path.parent() {
@@ -440,6 +447,7 @@ fn load_settings(state: &mut State) {
             "show" => value.chars().zip(state.show.iter_mut()).for_each(|(c, on)| *on = c != '0'),
             "backlog" => state.backlog_column = value != "false",
             "dense" => state.dense = value == "true",
+            "solid" => state.solid = value == "true",
             "done" => state.done_days = value.parse().unwrap_or(30),
             "icon" => state.icon = value.into(),
             _ => {}

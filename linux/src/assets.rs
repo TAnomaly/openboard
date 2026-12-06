@@ -59,6 +59,12 @@ pub fn load_font() {
     unsafe { FcConfigAppFontAddFile(std::ptr::null_mut(), file.as_ptr().cast()) };
 }
 
+/// The app icon `name` (or the default) as a texture, for the sidebar.
+pub fn icon_texture(name: &str) -> Option<gtk4::gdk::Texture> {
+    let bytes = ICONS.iter().find(|(n, _)| *n == name).map_or(ICONS[4].1, |(_, b)| b);
+    gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_static(bytes)).ok()
+}
+
 /// Where launchers look for the app icon.
 pub fn icon_path() -> PathBuf {
     glib::user_data_dir().join(format!("icons/hicolor/256x256/apps/{APP_ID}.png"))

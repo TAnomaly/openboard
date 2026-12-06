@@ -42,7 +42,16 @@ pub fn build(app: &A) {
     let brand = ui::hbox(8);
     brand.set_margin_start(8);
     brand.set_margin_bottom(8);
-    brand.append(&ui::icon("kanban"));
+    // The app icon chosen in Settings, as the Mac app shows its own.
+    match crate::assets::icon_texture(&s.icon) {
+        Some(texture) => {
+            let logo = gtk::Image::from_paintable(Some(&texture));
+            logo.set_pixel_size(20);
+            logo.add_css_class("ob-logo");
+            brand.append(&logo);
+        }
+        None => brand.append(&ui::icon("kanban")),
+    }
     brand.append(&ui::lbl("OpenBoard", "brand"));
     top.append(&brand);
     let handle = gtk::WindowHandle::new();

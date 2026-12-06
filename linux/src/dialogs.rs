@@ -474,6 +474,7 @@ pub fn settings(app: &A) {
             Ok(()) => {
                 a.st.borrow_mut().icon = name.to_string();
                 a.save_settings();
+                a.refresh();
             }
             Err(error) => a.error(&format!("Couldn't write {}: {error}", crate::assets::icon_path().display())),
         }
