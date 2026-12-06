@@ -6,6 +6,8 @@
 #
 # The DMG is attached twice: OpenBoard-0.2.0.dmg, and OpenBoard.dmg, which the
 # site's download links point at through releases/latest, so they never change.
+# The Linux app goes beside it the same way: OpenBoard-0.2.0-linux-x86_64.tar.gz and
+# OpenBoard-linux-x86_64.tar.gz. Unpack it and run ./install.sh; the font and icons are inside.
 name: Release
 
 on:
@@ -46,6 +48,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "OpenBoard ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+
+  linux:
+    needs: dmg
+    # The oldest Ubuntu with GTK 4.12, so the binary runs on it and everything newer.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: GTK 4
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+      - name: Test and build
+        working-directory: linux
+        run: cargo test --locked && cargo build --release --locked
+      - name: Pack
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/OpenBoard
+          cp linux/target/release/openboard linux/install.sh linux/fonts/Inter-LICENSE.txt LICENSE dist/OpenBoard/
+          cp site/shared/icons/columns-dark.png dist/OpenBoard/openboard.png
+          tar -C dist -czf "dist/OpenBoard-$version-linux-x86_64.tar.gz" OpenBoard
+          cp "dist/OpenBoard-$version-linux-x86_64.tar.gz" dist/OpenBoard-linux-x86_64.tar.gz
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz
 
   site:
     needs: dmg

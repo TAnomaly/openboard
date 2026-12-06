@@ -1,23 +1,28 @@
 #!/bin/sh
-# Builds OpenBoard for Linux and installs it for this user: the `openboard` executable (the app, and
-# the agent command when given arguments), a desktop entry, and the icon. Nothing needs root.
+# Installs OpenBoard for this user: the `openboard` executable (the app, and the agent command when
+# given arguments), a desktop entry, and the icon. Nothing needs root.
 #
-# Needs: Rust (rustup) and the GTK 4 headers: sudo apt install build-essential libgtk-4-dev
+# From a release download: run ./install.sh in the unpacked folder; it installs the binary beside it.
+# From the source: it builds first. Needs Rust (rustup) and the GTK 4 headers:
+#   sudo apt install build-essential libgtk-4-dev
+# The font and the other app icons are inside the binary.
 set -eu
 cd "$(dirname "$0")"
 
-cargo build --release
+if [ -x ./openboard ] && [ -f ./openboard.png ]; then
+  binary=./openboard icon=./openboard.png
+else
+  cargo build --release
+  binary=target/release/openboard icon=../site/shared/icons/columns-dark.png
+fi
 
 bin="${XDG_BIN_HOME:-$HOME/.local/bin}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 id=io.github.igorsyrbu.OpenBoard
 
-install -Dm755 target/release/openboard "$bin/openboard"
-# Every app icon goes beside the data for Settings to choose from; an icon already chosen stays.
-mkdir -p "$data/OpenBoard/icons"
-cp ../site/shared/icons/*.png "$data/OpenBoard/icons/"
-[ -f "$data/icons/hicolor/256x256/apps/$id.png" ] ||
-  install -Dm644 ../site/shared/icons/columns-dark.png "$data/icons/hicolor/256x256/apps/$id.png"
+install -Dm755 "$binary" "$bin/openboard"
+# An icon already chosen in Settings stays.
+[ -f "$data/icons/hicolor/256x256/apps/$id.png" ] || install -Dm644 "$icon" "$data/icons/hicolor/256x256/apps/$id.png"
 mkdir -p "$data/applications"
 # The full path: launchers don't always have ~/.local/bin on their PATH.
 cat > "$data/applications/$id.desktop" <<DESKTOP

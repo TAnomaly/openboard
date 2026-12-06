@@ -1,4 +1,5 @@
 /* Colors come from named colors that ui::stylesheet writes in front of this file. Classes carry an ob- prefix: desktop themes style .card, .sidebar, .title. */
+window, popover { font-family: "Inter Variable", Inter, sans-serif; }
 window.ob-ob { background: linear-gradient(135deg, @win_a, @win_b, @win_c); color: @page_fg; font-size: 13px; }
 window.ob-dialog-ob { background: @page_bg; color: @page_fg; font-size: 13px; }
 /* A menu takes the page's colors, not the desktop theme's: the theme can be dark while the page is light. */

@@ -460,34 +460,25 @@ pub fn settings(app: &A) {
     }
     body.append(&field("Accent", &accents));
 
-    // The app icons `install.sh` put beside the data: choosing one copies it over the installed icon.
-    let folder = glib::user_data_dir().join("OpenBoard/icons");
-    let mut icons: Vec<String> = std::fs::read_dir(&folder)
-        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    icons.retain(|name| name.ends_with(".png"));
-    icons.sort();
-    if !icons.is_empty() {
-        let names: Vec<&str> = icons.iter().map(|name| name.trim_end_matches(".png")).collect();
-        let current = app.st.borrow().icon.clone();
-        let wanted = if current.is_empty() { "columns-dark" } else { &current };
-        let choice = gtk::DropDown::from_strings(&names);
-        choice.set_selected(names.iter().position(|name| *name == wanted).unwrap_or(0) as u32);
-        choice.set_tooltip_text(Some("Launchers may show the new icon only after you log in again."));
-        let (a, icons) = (app.clone(), icons.clone());
-        choice.connect_selected_notify(move |choice| {
-            let Some(name) = icons.get(choice.selected() as usize) else { return };
-            let target = glib::user_data_dir().join("icons/hicolor/256x256/apps/io.github.igorsyrbu.OpenBoard.png");
-            match std::fs::copy(folder.join(name), &target) {
-                Ok(_) => {
-                    a.st.borrow_mut().icon = name.trim_end_matches(".png").into();
-                    a.save_settings();
-                }
-                Err(error) => a.error(&format!("Couldn't write {}: {error}", target.display())),
+    // The app icons the binary carries: choosing one writes it where launchers look.
+    let names: Vec<&str> = crate::assets::ICONS.iter().map(|(name, _)| *name).collect();
+    let current = app.st.borrow().icon.clone();
+    let wanted = if current.is_empty() { crate::assets::DEFAULT_ICON } else { &current };
+    let choice = gtk::DropDown::from_strings(&names);
+    choice.set_selected(names.iter().position(|name| *name == wanted).unwrap_or(0) as u32);
+    choice.set_tooltip_text(Some("Launchers may show the new icon only after you log in again."));
+    let a = app.clone();
+    choice.connect_selected_notify(move |choice| {
+        let Some(name) = names.get(choice.selected() as usize) else { return };
+        match crate::assets::set_icon(name) {
+            Ok(()) => {
+                a.st.borrow_mut().icon = name.to_string();
+                a.save_settings();
             }
-        });
-        body.append(&field("App icon", &choice));
-    }
+            Err(error) => a.error(&format!("Couldn't write {}: {error}", crate::assets::icon_path().display())),
+        }
+    });
+    body.append(&field("App icon", &choice));
 
     let data = ui::hbox(8);
     let a = app.clone();

@@ -72,6 +72,12 @@ where it is.
 
 The same Rust core with a GTK 4 window, in `linux/`. Ubuntu 24.04 or later (GTK 4.12 or later).
 
+From a release: download `OpenBoard-linux-x86_64.tar.gz` from the
+[latest release](https://github.com/igorsyrbu/openboard/releases/latest), unpack it, and run
+`./install.sh` in the `OpenBoard` folder.
+
+From the source:
+
 ```bash
 sudo apt install build-essential libgtk-4-dev   # and Rust: https://rustup.rs
 git clone https://github.com/igorsyrbu/openboard
@@ -79,7 +85,8 @@ cd openboard
 linux/install.sh
 ```
 
-That installs `~/.local/bin/openboard`, a desktop entry, and the icon. `openboard` alone opens the
+That installs `~/.local/bin/openboard`, a desktop entry, and the icon. The Inter font and the app icons
+are inside the binary, so it looks the same on any desktop. `openboard` alone opens the
 app; with arguments it is the agent command (`openboard projects`, `openboard mcp`). The data is
 `~/.local/share/OpenBoard/OpenBoard.sqlite`, with a daily JSON backup in `Backups` beside it.
 

@@ -4,6 +4,7 @@
 //! state that matters, and a board is a few hundred widgets. Started with arguments, the same
 //! executable is the `openboard` agent command and never opens a display.
 
+mod assets;
 mod dialogs;
 mod icons;
 mod markdown;
@@ -500,6 +501,7 @@ fn build(application: &gtk::Application) {
 
     let mut state = State::default();
     load_settings(&mut state);
+    assets::ensure_icon(&state.icon);
     let background_sync = sync::start(store_path.clone());
     let app = Rc::new(App {
         store,
@@ -636,6 +638,7 @@ fn main() -> glib::ExitCode {
         // Safe here: the first thing the process does, before GTK or any thread starts.
         unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
     }
+    assets::load_font();
     // Every window, dialogs too, carries the app id, so the desktop file and window rules match.
     glib::set_prgname(Some("io.github.igorsyrbu.OpenBoard"));
     let application = gtk::Application::builder().application_id("io.github.igorsyrbu.OpenBoard").build();
