@@ -629,6 +629,7 @@ fn build(application: &gtk::Application) {
     // second while the window exists, and a backup check once an hour.
     let a = app.clone();
     let ticks = Cell::new(0u32);
+    let timer_told = RefCell::new(String::new());
     glib::timeout_add_seconds_local(1, move || {
         if a.store.data_version().unwrap_or(0) != a.st.borrow().version {
             a.refresh();
@@ -642,6 +643,9 @@ fn build(application: &gtk::Application) {
             for (title, body) in sync.take_events() {
                 notify::send(&a, "openproject", &title, &body);
             }
+        }
+        if ticks.get().is_multiple_of(60) {
+            notify::long_timer(&a, &timer_told);
         }
         if ticks.replace(ticks.get() + 1).is_multiple_of(3600) {
             a.back_up_if_due();
