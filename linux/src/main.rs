@@ -8,6 +8,7 @@ mod assets;
 mod dialogs;
 mod icons;
 mod markdown;
+mod notify;
 mod pages;
 mod panel;
 mod pickers;
@@ -98,6 +99,8 @@ pub struct State {
     pub done_days: i64,
     /// The app icon chosen in Settings, like `columns-dark`.
     pub icon: String,
+    /// The day the due-date summary was last sent.
+    pub notified: String,
     /// The window is narrow (half a screen in a tiling layout): less sits side by side.
     pub compact: bool,
     pub version: i64,
@@ -267,8 +270,18 @@ impl App {
         let s = self.st.borrow();
         let show: String = s.show.iter().map(|on| if *on { '1' } else { '0' }).collect();
         let text = format!(
-            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\n",
-            s.pid, s.list, s.appearance, s.accent, s.sidebar, s.backlog_column, s.dense, s.solid, s.done_days, s.icon
+            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\nnotified={}\n",
+            s.pid,
+            s.list,
+            s.appearance,
+            s.accent,
+            s.sidebar,
+            s.backlog_column,
+            s.dense,
+            s.solid,
+            s.done_days,
+            s.icon,
+            s.notified
         );
         let path = settings_path();
         if let Some(folder) = path.parent() {
@@ -450,6 +463,7 @@ fn load_settings(state: &mut State) {
             "solid" => state.solid = value == "true",
             "done" => state.done_days = value.parse().unwrap_or(30),
             "icon" => state.icon = value.into(),
+            "notified" => state.notified = value.into(),
             _ => {}
         }
     }
@@ -624,8 +638,14 @@ fn build(application: &gtk::Application) {
         {
             a.refresh();
         }
+        if let Some(sync) = &a.sync {
+            for (title, body) in sync.take_events() {
+                notify::send(&a, "openproject", &title, &body);
+            }
+        }
         if ticks.replace(ticks.get() + 1).is_multiple_of(3600) {
             a.back_up_if_due();
+            notify::due_digest(&a);
         }
         glib::ControlFlow::Continue
     });

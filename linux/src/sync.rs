@@ -20,6 +20,8 @@ pub struct Sync {
     pub note: Mutex<String>,
     /// Problems from the last run, for the tooltip.
     pub detail: Mutex<String>,
+    /// Notifications for the window to send: title and body.
+    events: Mutex<Vec<(String, String)>>,
     now: AtomicBool,
 }
 
@@ -33,6 +35,10 @@ impl Sync {
         self.note.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    pub fn take_events(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub fn detail(&self) -> String {
         self.detail.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -40,6 +46,26 @@ impl Sync {
 
 fn clock() -> String {
     glib::DateTime::now_local().and_then(|now| now.format("%H:%M")).map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// What a run is worth a notification for: work that arrived, and problems not already told.
+fn events(report: &Report, detail: &str, told: &mut String) -> Vec<(String, String)> {
+    let mut events = Vec::new();
+    if report.pulled_new > 0 {
+        let what = if report.pulled_new == 1 {
+            "1 new work item".to_string()
+        } else {
+            format!("{} new work items", report.pulled_new)
+        };
+        events.push((format!("OpenProject: {what}"), "Assigned to you.".to_string()));
+    }
+    if !detail.is_empty() && detail != told {
+        let count = detail.lines().count();
+        let first = detail.lines().next().unwrap_or_default().to_string();
+        events.push((format!("OpenProject: {count} to look at"), first));
+    }
+    *told = detail.to_string();
+    events
 }
 
 fn summary(report: &Report) -> (String, String) {
@@ -69,6 +95,7 @@ pub fn start(store_path: String) -> Option<Arc<Sync>> {
     std::thread::spawn(move || {
         let Ok(store) = ProjectStore::open(store_path) else { return };
         let (mut last, mut seen) = (None::<Instant>, store.data_version().ok());
+        let mut told = String::new();
         loop {
             let version = store.data_version().ok();
             let changed = version != seen && last.is_some_and(|at| at.elapsed() >= AFTER_CHANGE);
@@ -83,7 +110,12 @@ pub fn start(store_path: String) -> Option<Arc<Sync>> {
                 };
                 let result = Client::new(&settings).and_then(|client| openproject::sync(&store, &client, &settings));
                 let (note, detail) = match result {
-                    Ok(report) => summary(&report),
+                    Ok(report) => {
+                        let (note, detail) = summary(&report);
+                        let new = events(&report, &detail, &mut told);
+                        sync.events.lock().unwrap_or_else(|p| p.into_inner()).extend(new);
+                        (note, detail)
+                    }
                     Err(error) => (format!("Not synced {} · offline?", clock()), error.to_string()),
                 };
                 *sync.note.lock().unwrap_or_else(|p| p.into_inner()) = note;
@@ -96,4 +128,20 @@ pub fn start(store_path: String) -> Option<Arc<Sync>> {
         }
     });
     Some(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use openboard_core::openproject::Report;
+
+    #[test]
+    fn tells_new_work_and_each_problem_once() {
+        let mut told = String::new();
+        let report = Report { pulled_new: 2, ..Report::default() };
+        let first = super::events(&report, "PP-3: conflict", &mut told);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].0, "OpenProject: 2 new work items");
+        assert!(super::events(&Report::default(), "PP-3: conflict", &mut told).is_empty());
+        assert_eq!(super::events(&Report::default(), "", &mut told).len(), 0);
+    }
 }
