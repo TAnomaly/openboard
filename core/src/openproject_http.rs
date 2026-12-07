@@ -253,7 +253,21 @@ impl Remote for Client {
                 { "id": { "operator": "=", "values": values } },
                 { "status": { "operator": "*", "values": null } }
             ]);
-            found.extend(self.elements("/api/v3/work_packages", &filters)?.iter().filter_map(work_package));
+            match self.elements("/api/v3/work_packages", &filters) {
+                Ok(list) => found.extend(list.iter().filter_map(work_package)),
+                // OpenProject 17 refuses the whole filter when one id is gone: ask one by one, and leave out
+                // the ones it can't find, so they count as gone. Other failures stop the sync as before.
+                Err(error) if error.to_string().starts_with("OpenProject 400") => {
+                    for id in chunk {
+                        match self.call("GET", &format!("/api/v3/work_packages/{id}"), &[], None) {
+                            Ok(v) => found.extend(work_package(&v)),
+                            Err(gone) if gone.to_string().starts_with("OpenProject 404") => {}
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(found)
     }

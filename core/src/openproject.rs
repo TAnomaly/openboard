@@ -221,7 +221,8 @@ impl Settings {
 // MARK: Mapping between lanes, priorities, types and the server's
 
 fn lower(text: &str) -> String {
-    text.to_lowercase()
+    // Turkish dotted capital I lowercases to i plus a combining dot; drop the dot so "İptal" reads "iptal".
+    text.to_lowercase().replace('\u{307}', "")
 }
 
 fn has_any(name: &str, words: &[&str]) -> bool {
@@ -233,6 +234,8 @@ const DOING_WORDS: [&str; 5] = ["progress", "devam", "işlem", "doing", "çalı�
 const WAITING_WORDS: [&str; 4] = ["hold", "bekle", "backlog", "later"];
 // Servers may leave `isClosed` off a status named "Closed", so the name counts too.
 const DONE_WORDS: [&str; 5] = ["closed", "kapal", "done", "bitti", "tamam"];
+// Cancelled work lands in Done too, but a card moved to Done goes out as completed, not cancelled.
+const CANCELLED_WORDS: [&str; 4] = ["iptal", "reject", "cancel", "wontfix"];
 
 /// The lane a server status lands in: a lane with the status's name, else by kind of status.
 pub fn lane_for_status(status: i64, catalog: &Catalog, lanes: &[Lane]) -> Option<String> {
@@ -243,7 +246,7 @@ pub fn lane_for_status(status: i64, catalog: &Catalog, lanes: &[Lane]) -> Option
         return Some(lane.id.clone());
     }
     let wanted = match named {
-        Some(s) if s.closed || has_any(&s.name, &DONE_WORDS) => TaskStatus::Done,
+        Some(s) if s.closed || has_any(&s.name, &DONE_WORDS) || has_any(&s.name, &CANCELLED_WORDS) => TaskStatus::Done,
         Some(s) if has_any(&s.name, &DOING_WORDS) => TaskStatus::Doing,
         Some(s) if has_any(&s.name, &WAITING_WORDS) => TaskStatus::Backlog,
         _ => TaskStatus::Todo,
@@ -436,15 +439,17 @@ struct Link {
     task_id: String,
     remote_id: i64,
     base: Fields,
+    synced_at: i64,
 }
 
 fn links(conn: &Connection) -> Result<Vec<Link>, CoreError> {
-    let mut statement = conn.prepare("SELECT task_id, remote_id, base FROM remote_task")?;
+    let mut statement = conn.prepare("SELECT task_id, remote_id, base, synced_at FROM remote_task")?;
     let rows = statement.query_map([], |row| {
         Ok(Link {
             task_id: row.get(0)?,
             remote_id: row.get(1)?,
             base: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+            synced_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -495,6 +500,18 @@ pub fn unlink_project(store: &ProjectStore, project_id: &str) -> Result<(), Core
 }
 
 /// The newest local change to a task, Unix milliseconds.
+/// Whether the task changed lane here after `since`.
+fn moved_since(conn: &Connection, task_id: &str, since: i64) -> Result<bool, CoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM task_change WHERE task_id = ?1 AND field = 'status' AND at > ?2 LIMIT 1",
+            params![task_id, since],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 fn last_local_change(conn: &Connection, task_id: &str) -> Result<i64, CoreError> {
     Ok(conn
         .query_row("SELECT max(at) FROM task_change WHERE task_id = ?1", [task_id], |row| row.get::<_, Option<i64>>(0))
@@ -702,7 +719,12 @@ impl<R: Remote> Sync<'_, R> {
         let task = self.store.task(link.task_id.clone())?;
         let lanes = self.store.lanes(task.project_id.clone())?;
         let view = LocalView { catalog: &self.catalog, lanes: &lanes, remote_of };
-        let local = view.fields(&task, Some(&link.base), Some(&wp.fields));
+        let mut local = view.fields(&task, Some(&link.base), Some(&wp.fields));
+        // The lane is the only local trace of status: a card that hasn't moved since the last sync keeps
+        // its status, even when the server's statuses were renamed or reflagged meanwhile.
+        if !moved_since(&self.store.connection(), &task.id, link.synced_at)? {
+            local.status = link.base.status;
+        }
         let remote_newer = wp.updated_at > last_local_change(&self.store.connection(), &task.id)?;
         let mut merged = merge(&link.base, &local, &wp.fields, remote_newer);
         if merged.to_local.is_empty() && merged.to_remote.is_empty() {

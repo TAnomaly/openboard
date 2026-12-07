@@ -254,4 +254,31 @@ fn a_status_named_closed_is_done_even_without_is_closed() {
     let lanes = [lane("To Do", TaskStatus::Todo), lane("Done", TaskStatus::Done)];
     assert_eq!(lane_for_status(12, &catalog, &lanes).as_deref(), Some("Done"));
     assert_eq!(status_for_lane(&lane("Bitti", TaskStatus::Done), &catalog), 12, "not Rejected");
+    catalog.statuses.iter_mut().find(|s| s.id == 14).unwrap().closed = false;
+    assert_eq!(lane_for_status(14, &catalog, &lanes).as_deref(), Some("Done"), "cancelled lands in Done");
+    catalog.statuses.iter_mut().find(|s| s.id == 14).unwrap().name = "İptal edildi".into();
+    assert_eq!(lane_for_status(14, &catalog, &lanes).as_deref(), Some("Done"), "Turkish İ");
+}
+
+#[test]
+fn renamed_server_statuses_dont_move_cards_back_out() {
+    let (mut server, store) = (Server::new(), store());
+    let rejected = server.add("Wontfix", new_fields());
+    let on_hold = server.add("Later", new_fields());
+    sync(&store, &server, &settings()).unwrap();
+    server.edit(rejected, i64::MAX / 2, |f| f.status = 14);
+    server.edit(on_hold, i64::MAX / 2, |f| f.status = 13);
+    sync(&store, &server, &settings()).unwrap();
+    assert_eq!(task_for(&store, rejected).status, TaskStatus::Done);
+    server.state.borrow_mut().updates.clear();
+    // An admin renames the statuses and takes "closed" off Rejected.
+    for (id, name) in [(14, "İptal edildi"), (13, "Beklemede")] {
+        let status = server.catalog.statuses.iter_mut().find(|s| s.id == id).unwrap();
+        status.name = name.into();
+        status.closed = false;
+    }
+    sync(&store, &server, &settings()).unwrap();
+    assert!(server.state.borrow().updates.is_empty(), "nothing moved here, so nothing goes out");
+    let state = server.state.borrow();
+    assert_eq!((state.packages[&rejected].fields.status, state.packages[&on_hold].fields.status), (14, 13));
 }
