@@ -142,7 +142,7 @@ pub struct Settings {
     /// Take in every work package you can see, not only the open ones assigned to you.
     #[serde(default)]
     pub everyone: bool,
-    /// The server's address on the office network (like `192.168.1.20`), used when its name doesn't
+    /// The server's address on the office network (like `10.0.0.20`), used when its name doesn't
     /// resolve, as when a VPN that serves the name is off. The certificate is still checked by name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lan_address: String,

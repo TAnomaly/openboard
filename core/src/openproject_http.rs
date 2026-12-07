@@ -478,11 +478,11 @@ mod lan_tests {
 
     #[test]
     fn an_unknown_name_falls_back_to_the_office_address() {
-        let fallback = super::LanFallback("192.168.1.20".parse().unwrap());
+        let fallback = super::LanFallback("10.0.0.20".parse().unwrap());
         let uri: ureq::http::Uri = "https://openboard-test.invalid/api/v3".parse().unwrap();
         let config = ureq::Agent::config_builder().build();
         let timeout = ureq::unversioned::transport::NextTimeout::default();
         let found = fallback.resolve(&uri, &config, timeout).unwrap();
-        assert_eq!(found.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["192.168.1.20:443"]);
+        assert_eq!(found.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["10.0.0.20:443"]);
     }
 }

@@ -756,7 +756,7 @@ fn api_tab(app: &A, page: &gtk::Box) {
 
     let lan = gtk::Entry::new();
     lan.set_text(&saved.lan_address);
-    lan.set_placeholder_text(Some("Optional, like 192.168.1.20"));
+    lan.set_placeholder_text(Some("Optional, like 10.0.0.20"));
     page.append(&field("Office address", &lan));
     page.append(&ui::wrapped(
         "The server's IP on the office network, used when its name doesn't resolve (a VPN off).",
