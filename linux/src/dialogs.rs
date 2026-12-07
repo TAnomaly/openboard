@@ -923,24 +923,7 @@ fn nextcloud_tab(app: &A, page: &gtk::Box) {
         let mut account = Account::load();
         account.url = fields.0.text().trim().trim_end_matches('/').to_string();
         account.lan_address = fields.1.text().trim().to_string();
-        let (a, line) = (a.clone(), line.clone());
-        line.set_text("Opening Nextcloud…");
-        glib::spawn_future_local(async move {
-            let (url, lan) = (account.url.clone(), account.lan_address.clone());
-            let pending = match gio::spawn_blocking(move || nextcloud::begin(&url, &lan)).await {
-                Ok(Ok(pending)) => pending,
-                Ok(Err(error)) => return line.set_text(&error),
-                Err(_) => return line.set_text("Connecting stopped unexpectedly."),
-            };
-            open_url(&a, &pending.login);
-            line.set_text("Sign in and grant access in the browser; this finishes on its own.");
-            let done = gio::spawn_blocking(move || nextcloud::finish(&pending, &mut account).map(|_| account)).await;
-            match done {
-                Ok(Ok(account)) => line.set_text(&format!("Connected as {}.", account.user)),
-                Ok(Err(error)) => line.set_text(&error),
-                Err(_) => line.set_text("Connecting stopped unexpectedly."),
-            }
-        });
+        connect(&a, account, line.clone(), Rc::new(|| {}));
     }));
     let line = status.clone();
     actions.append(&ui::text_button("Disconnect", "pill", move || {
@@ -957,6 +940,32 @@ fn nextcloud_tab(app: &A, page: &gtk::Box) {
     page.append(&status);
 }
 
+/// Signs in through the browser and reports on `line`; `then` runs once connected.
+fn connect(app: &A, mut account: crate::nextcloud::Account, line: gtk::Label, then: Rc<dyn Fn()>) {
+    use crate::nextcloud;
+    let a = app.clone();
+    line.set_text("Opening Nextcloud…");
+    glib::spawn_future_local(async move {
+        let (url, lan) = (account.url.clone(), account.lan_address.clone());
+        let pending = match gio::spawn_blocking(move || nextcloud::begin(&url, &lan)).await {
+            Ok(Ok(pending)) => pending,
+            Ok(Err(error)) => return line.set_text(&error),
+            Err(_) => return line.set_text("Connecting stopped unexpectedly."),
+        };
+        open_url(&a, &pending.login);
+        line.set_text("Sign in and grant access in the browser; this finishes on its own.");
+        let done = gio::spawn_blocking(move || nextcloud::finish(&pending, &mut account).map(|_| account)).await;
+        match done {
+            Ok(Ok(account)) => {
+                line.set_text(&format!("Connected as {}.", account.user));
+                then();
+            }
+            Ok(Err(error)) => line.set_text(&error),
+            Err(_) => line.set_text("Connecting stopped unexpectedly."),
+        }
+    });
+}
+
 /// Browse your Nextcloud files; `chosen` gets the picked file or folder and its link.
 pub fn pick_file(app: &A, chosen: impl Fn(String, String) + 'static) {
     use crate::nextcloud::{self, Account};
@@ -965,6 +974,7 @@ pub fn pick_file(app: &A, chosen: impl Fn(String, String) + 'static) {
     place.set_xalign(0.0);
     body.append(&place);
     let rows = ui::vbox(2);
+    let list = rows.clone();
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .min_content_height(380)
@@ -1048,6 +1058,33 @@ pub fn pick_file(app: &A, chosen: impl Fn(String, String) + 'static) {
         held.borrow_mut().take();
         glib::Propagation::Proceed
     });
+    // Not connected yet: connect right here, then show the files.
+    let account = Account::load();
+    if !account.connected() {
+        let note = ui::wrapped(
+            if account.url.is_empty() {
+                "Set the Nextcloud server in Settings › Nextcloud first."
+            } else {
+                "Connect opens Nextcloud in the browser: sign in and grant access, and your files show here."
+            },
+            "dim",
+            60,
+        );
+        list.append(&note);
+        if !account.url.is_empty() {
+            let (a, line, open) = (app.clone(), note.clone(), open.clone());
+            list.append(&ui::text_button("Connect", "pill", move || {
+                let open = open.clone();
+                let then: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(open) = open.borrow().clone() {
+                        open(String::new());
+                    }
+                });
+                connect(&a, Account::load(), line.clone(), then);
+            }));
+        }
+        return;
+    }
     if let Some(open) = open.borrow().clone() {
         open(String::new());
     }

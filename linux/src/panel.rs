@@ -308,8 +308,8 @@ pub fn build(app: &A) {
         notes_label.set_hexpand(true);
         notes_label.set_xalign(0.0);
         notes_title.append(&notes_label);
-        // Links a Nextcloud file into the notes, once Settings › Nextcloud is connected.
-        if crate::nextcloud::Account::load().connected() {
+        // Links a Nextcloud file into the notes; the picker connects first if needed.
+        {
             let (a, tid, view) = (app.clone(), id.clone(), notes_view.clone());
             notes_title.append(&ui::text_button("Add file", "pill", move || {
                 let (b, tid, view) = (a.clone(), tid.clone(), view.clone());
