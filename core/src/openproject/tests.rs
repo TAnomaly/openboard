@@ -55,8 +55,8 @@ fn pulls_assigned_work_with_lanes_priorities_and_parents() {
     assert_eq!(project.name, "Website");
     let (epic_task, child_task) = (task_for(&store, epic), task_for(&store, child));
     assert_eq!(epic_task.kind, TaskKind::Feature);
-    assert_eq!(epic_task.lane_id, lane_named(&store, &project.id, "To Do").id);
-    assert_eq!(child_task.lane_id, lane_named(&store, &project.id, "In Progress").id);
+    assert_eq!(epic_task.lane_id, lane_named(&store, &project.id, "New").id);
+    assert_eq!(child_task.lane_id, lane_named(&store, &project.id, "In progress").id);
     assert_eq!(child_task.priority, Priority::High);
     assert_eq!(child_task.parent_id, Some(epic_task.id.clone()));
     assert_eq!((child_task.due_date.as_deref(), child_task.estimate_minutes), (Some("2026-12-20"), Some(150)));
@@ -324,4 +324,32 @@ fn headings_become_modules_and_assignees_labels() {
     sync(&store, &server, &settings()).unwrap();
     assert_eq!(names(leaf), ["@Merve Özalp", "OpenProject"]);
     assert!(server.state.borrow().updates.is_empty());
+}
+
+#[test]
+fn lanes_follow_the_server_statuses_by_name_and_order() {
+    let (server, store) = (Server::new(), store());
+    let closed = server.add("Shipped", new_fields());
+    let held = server.add("Waiting on parts", Fields { status: 13, ..new_fields() });
+    let new = server.add("Fresh", new_fields());
+    sync(&store, &server, &settings()).unwrap();
+    server.edit(closed, i64::MAX / 2, |f| f.status = 12);
+    sync(&store, &server, &settings()).unwrap();
+    sync(&store, &server, &settings()).unwrap();
+
+    let project = only_project(&store);
+    let board: Vec<String> = store
+        .lanes(project.id.clone())
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.status != TaskStatus::Backlog)
+        .map(|l| l.name)
+        .collect();
+    // To Do and Done gave way to New and Closed; nothing is in progress, so that default stays.
+    assert_eq!(board, ["New", "On hold", "Closed", "In Progress"]);
+    for (wp, lane) in [(closed, "Closed"), (held, "On hold"), (new, "New")] {
+        assert_eq!(task_for(&store, wp).lane_id, lane_named(&store, &project.id, lane).id);
+    }
+    assert_eq!(task_for(&store, closed).status, TaskStatus::Done);
+    assert!(server.state.borrow().updates.is_empty(), "rearranging here sends nothing");
 }

@@ -252,13 +252,23 @@ pub fn lane_for_status(status: i64, catalog: &Catalog, lanes: &[Lane]) -> Option
         return Some(lane.id.clone());
     }
     let wanted = match named {
-        Some(s) if s.closed || has_any(&s.name, &DONE_WORDS) || has_any(&s.name, &CANCELLED_WORDS) => TaskStatus::Done,
-        Some(s) if has_any(&s.name, &DOING_WORDS) => TaskStatus::Doing,
-        Some(s) if has_any(&s.name, &WAITING_WORDS) => TaskStatus::Backlog,
-        _ => TaskStatus::Todo,
+        Some(s) if has_any(&s.name, &WAITING_WORDS) && !s.closed => TaskStatus::Backlog,
+        Some(s) => lane_kind(s),
+        None => TaskStatus::Todo,
     };
     let first = |status| lanes.iter().find(|lane| lane.status == status).map(|lane| lane.id.clone());
     first(wanted).or_else(|| first(TaskStatus::Todo)).or_else(|| lanes.first().map(|lane| lane.id.clone()))
+}
+
+/// What a lane named after this status means on the board: Done, In Progress, or To Do.
+fn lane_kind(status: &Named) -> TaskStatus {
+    if status.closed || has_any(&status.name, &DONE_WORDS) || has_any(&status.name, &CANCELLED_WORDS) {
+        TaskStatus::Done
+    } else if has_any(&status.name, &DOING_WORDS) {
+        TaskStatus::Doing
+    } else {
+        TaskStatus::Todo
+    }
 }
 
 /// The server status a lane stands for: one with the lane's name, else by the lane's status.
@@ -742,7 +752,78 @@ impl<R: Remote> Sync<'_, R> {
                 self.report.errors.push(format!("#{}: {error}", wp.id));
             }
         }
-        self.people_and_headings(&all, &fetched)
+        self.people_and_headings(&all, &fetched)?;
+        self.mirror_lanes()
+    }
+
+    /// A linked project's board shows the server statuses its work is in, by the same names and in the
+    /// server's order, each card in its status's lane. Default lanes left empty by that go; lanes you
+    /// made stay.
+    fn mirror_lanes(&mut self) -> Result<(), CoreError> {
+        let mut by_project: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+        let all = links(&self.store.connection())?;
+        for link in all {
+            let Ok(task) = self.store.task(link.task_id.clone()) else { continue };
+            if task.archived_at.is_none() {
+                by_project.entry(task.project_id).or_default().push((task.id, link.base.status));
+            }
+        }
+        for (project_id, tasks) in by_project {
+            let mut used: Vec<&Named> =
+                self.catalog.statuses.iter().filter(|s| tasks.iter().any(|(_, status)| *status == s.id)).collect();
+            used.sort_by_key(|s| s.position);
+            let mut lanes = self.store.lanes(project_id.clone())?;
+            for status in &used {
+                let same =
+                    lanes.iter().find(|l| l.status != TaskStatus::Backlog && lower(&l.name) == lower(&status.name));
+                if let Some(lane) = same.filter(|l| l.name != status.name) {
+                    // "In Progress" here, "In progress" there: spelled as the server spells it.
+                    self.store.rename_lane(lane.id.clone(), status.name.clone())?;
+                    lanes = self.store.lanes(project_id.clone())?;
+                } else if same.is_none() {
+                    self.store.create_lane(project_id.clone(), status.name.clone(), lane_kind(status))?;
+                    lanes = self.store.lanes(project_id.clone())?;
+                }
+            }
+            let board: Vec<&Lane> = lanes.iter().filter(|l| l.status != TaskStatus::Backlog).collect();
+            for (task_id, status) in &tasks {
+                let Some(named) = self.catalog.statuses.iter().find(|s| s.id == *status) else { continue };
+                let Some(lane) = board.iter().find(|l| lower(&l.name) == lower(&named.name)) else { continue };
+                // A card already in a lane that stands for its status (one you made, like "Review") stays.
+                let here = self.store.task(task_id.clone())?.lane_id;
+                let fits = lanes.iter().find(|l| l.id == here).is_some_and(|l| {
+                    !db::DEFAULT_LANES.iter().any(|(name, _)| *name == l.name)
+                        && status_for_lane(l, &self.catalog) == *status
+                });
+                if here != lane.id && !fits {
+                    let end = db::task_ids_in_lane(&self.store.connection(), &lane.id)?.len() as u32;
+                    self.store.move_task(task_id.clone(), lane.id.clone(), end)?;
+                }
+            }
+            let order: Vec<String> = used
+                .iter()
+                .filter_map(|s| board.iter().find(|l| lower(&l.name) == lower(&s.name)).map(|l| l.id.clone()))
+                .collect();
+            // The server's lanes lead the board, in its order; lanes you made follow.
+            let current: Vec<String> = board.iter().take(order.len()).map(|l| l.id.clone()).collect();
+            if current != order {
+                for (index, id) in order.iter().enumerate() {
+                    self.store.move_lane(id.clone(), index as u32)?;
+                }
+            }
+            let Some(keep) = order.first() else { continue };
+            for lane in &board {
+                let default = db::DEFAULT_LANES.iter().any(|(name, _)| *name == lane.name);
+                // Only once a server status stands in for it: a project with nothing closed yet keeps Done.
+                let replaced = used.iter().any(|s| lane_kind(s) == lane.status);
+                // Counted first: the store's lock must be let go before delete_lane takes it.
+                let empty = db::task_ids_in_lane(&self.store.connection(), &lane.id)?.is_empty();
+                if default && replaced && empty && !order.contains(&lane.id) {
+                    self.store.delete_lane(lane.id.clone(), keep.clone())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What the server knows about each card that OpenBoard has no field for: who it is assigned to, as an
