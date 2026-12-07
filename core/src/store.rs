@@ -741,6 +741,11 @@ impl ProjectStore {
         db::task_changes(&self.connection(), Some(&task_id))
     }
 
+    /// The latest `limit` changes to any work item of a project, archived ones included, newest first.
+    pub fn project_history(&self, project_id: String, limit: u32) -> Result<Vec<TaskChange>, CoreError> {
+        db::project_changes(&self.connection(), &project_id, limit)
+    }
+
     /// Changes whenever another connection (the `openboard` command, an agent) commits to the store,
     /// so the app knows to reload. Its own writes don't change it.
     pub fn data_version(&self) -> Result<i64, CoreError> {
@@ -1562,6 +1567,26 @@ mod tests {
         assert_eq!(copy.pins(project.id.clone()).unwrap(), store.pins(project.id.clone()).unwrap());
         store.delete_module(module.id.clone()).unwrap();
         assert!(store.pins(project.id.clone()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_history_lists_every_item_newest_first_and_only_that_project() {
+        let store = store();
+        let (web, book) =
+            (store.create_project("Website".into()).unwrap(), store.create_project("Book".into()).unwrap());
+        let todo = lane(&store, &web, TaskStatus::Todo);
+        let first = store.create_task(todo.id.clone(), "Header".into(), false).unwrap();
+        let second = store.create_task(todo.id.clone(), "Footer".into(), false).unwrap();
+        store.update_task(TaskItem { title: "Header v2".into(), ..first.clone() }).unwrap();
+        store.create_task(lane(&store, &book, TaskStatus::Todo).id, "Chapter".into(), false).unwrap();
+
+        let history = store.project_history(web.id.clone(), 10).unwrap();
+        let rows: Vec<(&str, &str)> = history.iter().map(|c| (c.task_id.as_str(), c.field.as_str())).collect();
+        assert_eq!(
+            rows,
+            [(first.id.as_str(), "title"), (second.id.as_str(), "created"), (first.id.as_str(), "created")]
+        );
+        assert_eq!(store.project_history(web.id, 1).unwrap().len(), 1);
     }
 
     #[test]

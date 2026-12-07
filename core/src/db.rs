@@ -399,6 +399,26 @@ pub(crate) fn delete_change(conn: &Connection, seq: i64) -> Result<(), CoreError
     Ok(())
 }
 
+/// A project's latest changes across its tasks, newest first.
+pub(crate) fn project_changes(conn: &Connection, project_id: &str, limit: u32) -> Result<Vec<TaskChange>, CoreError> {
+    let changes = conn
+        .prepare_cached(
+            "SELECT c.task_id, c.at, c.field, c.old_value, c.new_value FROM task_change c
+             JOIN task t ON t.id = c.task_id WHERE t.project_id = ?1 ORDER BY c.at DESC, c.seq DESC LIMIT ?2",
+        )?
+        .query_map(params![project_id, limit], |row| {
+            Ok(TaskChange {
+                task_id: row.get(0)?,
+                at: row.get(1)?,
+                field: row.get(2)?,
+                old_value: row.get(3)?,
+                new_value: row.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(changes)
+}
+
 /// A task's changes, newest first; `None` gives every task's, oldest first, for export.
 pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskChange>, CoreError> {
     let order = if task_id.is_some() { "DESC" } else { "ASC" };

@@ -57,6 +57,27 @@ pub fn build(app: &A) {
             let bar = bar("tag", "Labels", s.labels.len(), vec![add.upcast()]);
             shell(&page, app, p, "tag", "Labels", Some(bar), labels(app, &s))
         }
+        (View::Week, Some(p)) => {
+            let (title, count) = week_title(&s);
+            let mut trailing: Vec<gtk::Widget> = Vec::new();
+            for (label, tip, step) in
+                [("‹", "Last week (←)", -1), ("This week", "Back to this week", 0), ("›", "Next week (→)", 1)]
+            {
+                let a = app.clone();
+                trailing.push(
+                    ui::button(&ui::lbl(label, ""), "pill", tip, move || {
+                        let mut s = a.st.borrow_mut();
+                        s.week = if step == 0 { 0 } else { s.week + step };
+                        drop(s);
+                        a.refresh();
+                    })
+                    .upcast(),
+                );
+            }
+            let bar = bar("calendar", &title, count, trailing);
+            shell(&page, app, p, "calendar", "Week", Some(bar), week(app, &s, p))
+        }
+        (View::History, Some(p)) => shell(&page, app, p, "clock", "History", None, history(app, &s, p)),
         (View::Archived, Some(p)) => shell(&page, app, p, "archive", "Archived", None, archived(app, p)),
     }
     app.page.append(&page);
@@ -960,4 +981,142 @@ fn archived(app: &A, project: &Project) -> gtk::Widget {
         body.append(&row);
     }
     scrolled(app, "archived", &body)
+}
+
+/// Monday of the week `offset` weeks from this one.
+fn monday(offset: i32) -> Option<glib::DateTime> {
+    let now = glib::DateTime::now_local().ok()?;
+    now.add_days(1 - now.day_of_week() + 7 * offset).ok()
+}
+
+fn day_key(day: &glib::DateTime) -> String {
+    day.format("%Y-%m-%d").map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// The toolbar's "Dec 8 – 14, 2026", and how many items fall due that week.
+fn week_title(s: &State) -> (String, usize) {
+    let Some(start) = monday(s.week) else { return (String::new(), 0) };
+    let Ok(end) = start.add_days(6) else { return (String::new(), 0) };
+    let fmt = |d: &glib::DateTime, f: &str| d.format(f).map(|t| t.to_string()).unwrap_or_default();
+    let title = if start.month() == end.month() {
+        format!("{} – {}", fmt(&start, "%b %-d"), fmt(&end, "%-d, %Y"))
+    } else {
+        format!("{} – {}", fmt(&start, "%b %-d"), fmt(&end, "%b %-d, %Y"))
+    };
+    let (from, to) = (day_key(&start), day_key(&end));
+    let count = s
+        .tasks
+        .iter()
+        .filter(|t| t.due_date.as_deref().is_some_and(|d| d >= from.as_str() && d <= to.as_str()))
+        .count();
+    (title, count)
+}
+
+/// Seven day columns, Monday first, with the work items due each day and a field to add one.
+fn week(app: &A, s: &State, project: &Project) -> gtk::Widget {
+    let days = ui::hbox(10);
+    days.set_margin_top(14);
+    days.set_margin_bottom(14);
+    days.set_margin_start(14);
+    days.set_margin_end(14);
+    let Some(start) = monday(s.week) else { return days.upcast() };
+    let today = ui::today();
+    // New items go to the first To Do lane, as the board's "New task" does.
+    let lane = s.lanes.iter().find(|l| l.status == TaskStatus::Todo).or(s.lanes.first()).map(|l| l.id.clone());
+    for offset in 0..7 {
+        let Ok(day) = start.add_days(offset) else { continue };
+        let key = day_key(&day);
+        let column = ui::vbox(8);
+        column.add_css_class("ob-lane");
+        column.set_size_request(220, -1);
+        column.set_hexpand(true);
+        let head = ui::hbox(6);
+        head.append(&ui::lbl(&day.format("%A").map(|t| t.to_string()).unwrap_or_default(), "strong"));
+        head.append(&ui::lbl(&day.format("%-d %b").map(|t| t.to_string()).unwrap_or_default(), "dim"));
+        if key == today {
+            head.append(&ui::lbl("· Today", "strong small"));
+        }
+        column.append(&head);
+        let cards = ui::vbox(8);
+        for task in s.tasks.iter().filter(|t| t.due_date.as_deref() == Some(key.as_str())) {
+            cards.append(&card(app, s, &project.key, task));
+        }
+        column.append(&cards);
+        if let Some(lane) = lane.clone() {
+            let entry = gtk::Entry::new();
+            entry.set_placeholder_text(Some("New task"));
+            let a = app.clone();
+            entry.connect_activate(move |entry| {
+                let title = entry.text().trim().to_string();
+                if title.is_empty() {
+                    return;
+                }
+                let made = a
+                    .store
+                    .create_task(lane.clone(), title, false)
+                    .and_then(|task| a.store.update_task(TaskItem { due_date: Some(key.clone()), ..task }));
+                if a.act(made).is_some() {
+                    entry.set_text("");
+                }
+            });
+            column.append(&entry);
+        }
+        days.append(&column);
+    }
+    gtk::ScrolledWindow::builder()
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .hadjustment(&app.adjustment("week"))
+        .child(&days)
+        .vexpand(true)
+        .build()
+        .upcast()
+}
+
+/// Every change to the project's work items, newest first, a heading per day. A row opens its item.
+fn history(app: &A, s: &State, project: &Project) -> gtk::Widget {
+    let body = padded();
+    let changes = app.store.project_history(project.id.clone(), 500).unwrap_or_default();
+    if changes.is_empty() {
+        body.append(&ui::lbl("Nothing has changed yet.", "dim"));
+    }
+    let archived = app.store.archived_tasks(project.id.clone()).unwrap_or_default();
+    let titles: std::collections::HashMap<&str, &TaskItem> =
+        s.tasks.iter().chain(archived.iter()).map(|t| (t.id.as_str(), t)).collect();
+    let mut shown_day = String::new();
+    for change in &changes {
+        let when = glib::DateTime::from_unix_local(change.at / 1000).ok();
+        let fmt = |f: &str| when.as_ref().and_then(|w| w.format(f).ok()).map(|t| t.to_string()).unwrap_or_default();
+        let day = fmt("%A, %-d %B %Y");
+        if day != shown_day {
+            body.append(&ui::lbl(&day, "section"));
+            shown_day = day;
+        }
+        let row = ui::hbox(10);
+        row.add_css_class("ob-lrow");
+        row.append(&ui::lbl(&fmt("%H:%M"), "dim small"));
+        let task = titles.get(change.task_id.as_str());
+        let id = ui::lbl(&task.map(|t| task_id(&project.key, t)).unwrap_or_default(), "dim");
+        id.set_width_chars(8);
+        row.append(&id);
+        let title = ui::lbl(task.map(|t| t.title.as_str()).unwrap_or("(deleted)"), "");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(40);
+        row.append(&title);
+        row.append(&ui::lbl(&change.field, "strong small"));
+        let text = ui::lbl(&ui::change_text(change).replace('\n', " "), "dim");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.set_hexpand(true);
+        text.set_xalign(0.0);
+        row.append(&text);
+        let open = task.filter(|t| t.archived_at.is_none()).map(|t| t.id.clone());
+        let a = app.clone();
+        let button = ui::button(&row, "bare", "", move || {
+            if let Some(id) = &open {
+                a.st.borrow_mut().view = View::Items;
+                a.select(Some(id.clone()));
+            }
+        });
+        body.append(&button);
+    }
+    scrolled(app, "history", &body)
 }

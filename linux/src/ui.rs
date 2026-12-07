@@ -969,6 +969,15 @@ fn draw_icon(name: &str, cr: &cairo::Context) {
     }
 }
 
+/// What a history entry changed to: the new value, "x removed", or "x → y".
+pub fn change_text(change: &openboard_core::TaskChange) -> String {
+    match (change.old_value.is_empty(), change.new_value.is_empty()) {
+        (true, _) => change.new_value.clone(),
+        (false, true) => format!("{} removed", change.old_value),
+        (false, false) => format!("{} → {}", change.old_value, change.new_value),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

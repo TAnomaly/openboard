@@ -181,11 +181,7 @@ pub fn build(app: &A) {
                 first.make_ascii_uppercase();
             }
             entry.append(&ui::lbl(&field, "strong"));
-            let text = match (change.old_value.is_empty(), change.new_value.is_empty()) {
-                (true, _) => change.new_value.clone(),
-                (false, true) => format!("{} removed", change.old_value),
-                (false, false) => format!("{} → {}", change.old_value, change.new_value),
-            };
+            let text = ui::change_text(&change);
             if !text.is_empty() {
                 entry.append(&ui::wrapped(&text, "", 44));
             }
