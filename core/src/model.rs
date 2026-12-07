@@ -295,6 +295,10 @@ pub struct TaskChange {
     pub old_value: String,
     #[serde(default)]
     pub new_value: String,
+    /// Who made it, when not you here: "OpenProject · Dilek Çelik" for an edit sync brought in,
+    /// "OpenBoard → OpenProject" for what sync sent out. Empty for your own edits.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
 }
 
 /// Everything a project starts with, from the New Project form in the sidebar.

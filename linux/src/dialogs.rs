@@ -156,6 +156,9 @@ pub fn new_task(app: &A, lane: Option<String>) {
     let module_menu = gtk::DropDown::from_strings(&module_names);
     body.append(&field("Module", &module_menu));
     let due = gtk::Entry::new();
+    if let Some(day) = crate::pages::week_due(&app.st.borrow()) {
+        due.set_text(&day);
+    }
     due.set_placeholder_text(Some("YYYY-MM-DD"));
     body.append(&field("Due date", &due));
 

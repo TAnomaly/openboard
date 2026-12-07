@@ -71,7 +71,6 @@ pub fn build(app: &A) {
         (View::Items, "layers", "Work items"),
         (View::Modules, "cube", "Modules"),
         (View::Labels, "tag", "Labels"),
-        (View::Week, "calendar", "Week"),
         (View::History, "clock", "History"),
     ];
     // A module or label row below is the selected one when the filter is just that row.

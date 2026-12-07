@@ -781,6 +781,7 @@ fn record(connection: &Connection, task_id: &str, field: &str, old: &str, new: &
             field: field.into(),
             old_value: old.into(),
             new_value: new.into(),
+            actor: String::new(),
         },
     )
 }
@@ -794,8 +795,10 @@ const TEXT_EDIT_WINDOW_MS: i64 = 60_000;
 /// so History shows "before → after" once. Typed back to where it began, the entry goes away.
 fn record_text(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {
     let now = db::now_millis();
-    if let Some((seq, at, last_field, first_value)) = db::latest_change(connection, task_id)?
+    // Only your own run of edits folds: an edit from someone else stays its own entry.
+    if let Some((seq, at, last_field, first_value, actor)) = db::latest_change(connection, task_id)?
         && last_field == field
+        && actor == db::current_actor()
         && now - at < TEXT_EDIT_WINDOW_MS
     {
         return if first_value == new {

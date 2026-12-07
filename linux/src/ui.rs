@@ -978,6 +978,11 @@ pub fn change_text(change: &openboard_core::TaskChange) -> String {
     }
 }
 
+/// Who a history entry is by: you here, someone on OpenProject, or what sync sent there.
+pub fn actor_text(change: &openboard_core::TaskChange) -> &str {
+    if change.actor.is_empty() { "You · OpenBoard" } else { &change.actor }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -90,6 +90,14 @@ fn local_edits_go_out_and_server_edits_come_in() {
     let report = sync(&store, &server, &settings()).unwrap();
     assert_eq!((report.updated_here, report.updated_there), (1, 0));
     assert_eq!(task_for(&store, wp).due_date.as_deref(), Some("2027-01-05"));
+
+    // History says who: you, what went out, and what came in from the server.
+    let history = store.task_history(task.id.clone()).unwrap();
+    let by = |field: &str| history.iter().find(|c| c.field == field).map(|c| (c.actor.as_str(), c.new_value.as_str()));
+    assert_eq!(by("due date"), Some(("OpenProject", "2027-01-05")));
+    assert_eq!(by("sent"), Some(("OpenBoard → OpenProject", "title, status")));
+    assert_eq!(by("title").map(|c| c.0), Some(""));
+    assert_eq!(by("created").map(|c| c.0), Some("OpenProject"));
 }
 
 #[test]

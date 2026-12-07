@@ -124,6 +124,10 @@ pub trait Remote {
     /// The token user's time entries on these work packages.
     fn time_entries(&self, work_packages: &[i64]) -> Result<Vec<RemoteTime>, CoreError>;
     fn log_time(&self, work_package: i64, spent_on: &str, minutes: i64, comment: &str) -> Result<i64, CoreError>;
+    /// Who last changed this work package on the server, by name, if the server says.
+    fn last_editor(&self, _work_package: i64) -> Option<String> {
+        None
+    }
 }
 
 // MARK: Settings
@@ -506,7 +510,7 @@ pub fn unlink_project(store: &ProjectStore, project_id: &str) -> Result<(), Core
 fn moved_since(conn: &Connection, task_id: &str, since: i64) -> Result<bool, CoreError> {
     Ok(conn
         .query_row(
-            "SELECT 1 FROM task_change WHERE task_id = ?1 AND field = 'status' AND at > ?2 LIMIT 1",
+            "SELECT 1 FROM task_change WHERE task_id = ?1 AND field = 'status' AND actor = '' AND at > ?2 LIMIT 1",
             params![task_id, since],
             |_| Ok(()),
         )
@@ -516,7 +520,9 @@ fn moved_since(conn: &Connection, task_id: &str, since: i64) -> Result<bool, Cor
 
 fn last_local_change(conn: &Connection, task_id: &str) -> Result<i64, CoreError> {
     Ok(conn
-        .query_row("SELECT max(at) FROM task_change WHERE task_id = ?1", [task_id], |row| row.get::<_, Option<i64>>(0))
+        .query_row("SELECT max(at) FROM task_change WHERE task_id = ?1 AND actor = ''", [task_id], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
         .optional()?
         .flatten()
         .unwrap_or(0))
@@ -531,8 +537,35 @@ fn record(conn: &Connection, task_id: &str, field: &str, old: &str, new: &str) -
             field: field.into(),
             old_value: old.into(),
             new_value: new.into(),
+            actor: String::new(),
         },
     )
+}
+
+/// What sync sent to the server for a task, as a history entry.
+fn record_sent(conn: &Connection, task_id: &str, what: &str) -> Result<(), CoreError> {
+    db::record_change(
+        conn,
+        &crate::model::TaskChange {
+            task_id: task_id.into(),
+            at: db::now_millis(),
+            field: "sent".into(),
+            old_value: String::new(),
+            new_value: what.into(),
+            actor: "OpenBoard → OpenProject".into(),
+        },
+    )
+}
+
+/// A synced field as the history names it.
+fn field_name(key: &str) -> &str {
+    match key {
+        "subject" => "title",
+        "description" => "notes",
+        "due" => "due date",
+        "kind" => "type",
+        other => other,
+    }
 }
 
 // MARK: Sync
@@ -568,8 +601,8 @@ fn status_name(catalog: &Catalog, id: i64) -> String {
 pub fn sync(store: &ProjectStore, remote: &impl Remote, settings: &Settings) -> Result<Report, CoreError> {
     let catalog = remote.catalog()?;
     let mut run = Sync { store, remote, catalog, settings, report: Report::default() };
-    run.pull_new()?;
-    run.reconcile()?;
+    // What sync writes here is OpenProject's doing; reconcile names the person where it can.
+    db::with_actor("OpenProject", || run.pull_new().and_then(|_| run.reconcile()))?;
     run.push_new()?;
     run.time()?;
     Ok(run.report)
@@ -822,12 +855,19 @@ impl<R: Remote> Sync<'_, R> {
             }
         }
         if !merged.to_local.is_empty() {
-            self.apply(&task, &merged.result, &merged.to_local, remote_of)?;
+            let actor =
+                self.remote.last_editor(wp.id).map_or("OpenProject".into(), |who| format!("OpenProject · {who}"));
+            db::with_actor(&actor, || self.apply(&task, &merged.result, &merged.to_local, remote_of))?;
             self.report.updated_here += 1;
         }
         let mut saved = wp.clone();
         if !merged.to_remote.is_empty() {
             saved = self.remote.update(wp, &merged.result, &merged.to_remote)?;
+            record_sent(
+                &self.store.connection(),
+                &task.id,
+                &merged.to_remote.iter().map(|k| field_name(k)).collect::<Vec<_>>().join(", "),
+            )?;
             self.report.updated_there += 1;
         }
         save_link(&self.store.connection(), &task.id, &saved, &merged.result)?;
@@ -875,6 +915,7 @@ impl<R: Remote> Sync<'_, R> {
                 match self.remote.create(remote_project, &fields) {
                     Ok(wp) => {
                         save_link(&self.store.connection(), &task.id, &wp, &wp.fields)?;
+                        record_sent(&self.store.connection(), &task.id, &format!("created as #{}", wp.id))?;
                         self.report.pushed_new += 1;
                     }
                     Err(error) => self.report.errors.push(format!("{}-{}: {error}", project.key, task.number)),

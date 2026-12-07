@@ -38,7 +38,6 @@ pub enum View {
     Items,
     Modules,
     Labels,
-    Week,
     History,
     Archived,
 }
@@ -80,8 +79,8 @@ pub struct State {
     pub pid: String,
     pub view: View,
     pub list: bool,
-    /// The week the Week page shows: 0 is this one, -1 the last.
-    pub week: i32,
+    /// Work items filtered to one week by due date: 0 is this one, -1 the last. None shows all.
+    pub week: Option<i32>,
     pub filter: Filter,
     pub lanes: Vec<Lane>,
     pub tasks: Vec<TaskItem>,
@@ -628,9 +627,13 @@ fn build(application: &gtk::Application) {
             ("bracketleft", true, false, false) => a.move_selected(-1),
             ("Return", true, false, false) => a.done_selected(),
             ("Escape", false, false, false) if a.st.borrow().selected.is_some() => a.select(None),
-            // The Week page moves a week at a time, unless the arrows are for a text field.
-            ("Left" | "Right", false, false, false) if a.st.borrow().view == View::Week && !a.typing() => {
-                a.st.borrow_mut().week += if name == "Left" { -1 } else { 1 };
+            // A week-filtered Work items page moves a week at a time, unless the arrows are for a text field.
+            ("Left" | "Right", false, false, false)
+                if a.st.borrow().view == View::Items && a.st.borrow().week.is_some() && !a.typing() =>
+            {
+                if let Some(week) = a.st.borrow_mut().week.as_mut() {
+                    *week += if name == "Left" { -1 } else { 1 };
+                }
                 a.refresh();
             }
             (digit, false, false, true) if matches!(digit, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {

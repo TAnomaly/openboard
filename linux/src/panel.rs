@@ -185,7 +185,7 @@ pub fn build(app: &A) {
             if !text.is_empty() {
                 entry.append(&ui::wrapped(&text, "", 44));
             }
-            entry.append(&ui::lbl(&ui::stamp(change.at), "dim small"));
+            entry.append(&ui::lbl(&format!("{} · {}", ui::stamp(change.at), ui::actor_text(&change)), "dim small"));
             list.append(&entry);
         }
         let scroller =

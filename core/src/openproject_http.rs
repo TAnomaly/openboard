@@ -344,6 +344,14 @@ impl Remote for Client {
         Ok(entries)
     }
 
+    fn last_editor(&self, wp: i64) -> Option<String> {
+        let activities = self.call("GET", &format!("/api/v3/work_packages/{wp}/activities"), &[], None).ok()?;
+        // Activities link the user without a name: one more call, only for work packages that changed there.
+        let user =
+            activities["_embedded"]["elements"].as_array()?.last()?["_links"]["user"]["href"].as_str()?.to_string();
+        self.call("GET", &user, &[], None).ok()?["name"].as_str().map(str::to_string)
+    }
+
     fn log_time(&self, wp: i64, spent_on: &str, minutes: i64, comment: &str) -> Result<i64, CoreError> {
         let mut payload = json!({
             "spentOn": spent_on,

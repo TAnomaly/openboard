@@ -1,4 +1,22 @@
+use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+thread_local! {
+    /// Who this thread's history entries are by; set around sync's writes, empty otherwise.
+    static ACTOR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Runs `f` with history entries written on this thread credited to `actor`.
+pub(crate) fn with_actor<T>(actor: &str, f: impl FnOnce() -> T) -> T {
+    let before = ACTOR.with(|a| a.replace(actor.to_string()));
+    let result = f();
+    ACTOR.with(|a| *a.borrow_mut() = before);
+    result
+}
+
+pub(crate) fn current_actor() -> String {
+    ACTOR.with(|a| a.borrow().clone())
+}
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -20,6 +38,7 @@ const MIGRATIONS: &[Migration] = &[
     add_task_history,
     add_task_archive,
     add_parents_time_and_sync,
+    add_change_actor,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -257,6 +276,12 @@ fn add_project_themes(conn: &Connection) -> Result<(), CoreError> {
 }
 
 /// Archived tasks leave the board but stay in the store, ready to restore.
+/// Who made a change, when it wasn't you here (see `TaskChange::actor`). Empty takes no space per row.
+fn add_change_actor(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch("ALTER TABLE task_change ADD COLUMN actor TEXT NOT NULL DEFAULT '';")?;
+    Ok(())
+}
+
 fn add_task_archive(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch("ALTER TABLE task ADD COLUMN archived_at INTEGER;")?;
     Ok(())
@@ -369,20 +394,30 @@ fn add_task_history(conn: &Connection) -> Result<(), CoreError> {
 
 pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<(), CoreError> {
     conn.prepare_cached(
-        "INSERT INTO task_change (task_id, at, field, old_value, new_value) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![change.task_id, change.at, change.field, change.old_value, change.new_value])?;
+    .execute(params![
+        change.task_id,
+        change.at,
+        change.field,
+        change.old_value,
+        change.new_value,
+        if change.actor.is_empty() { current_actor() } else { change.actor.clone() }
+    ])?;
     Ok(())
 }
 
-/// The task's most recent change: its row number, time, field, and old value.
-pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<(i64, i64, String, String)>, CoreError> {
+/// Row number, time, field, old value, and actor.
+type LatestChange = (i64, i64, String, String, String);
+
+/// The task's most recent change.
+pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<LatestChange>, CoreError> {
     let mut statement = conn.prepare_cached(
-        "SELECT seq, at, field, old_value FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
+        "SELECT seq, at, field, old_value, actor FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
     )?;
     let mut rows = statement.query([task_id])?;
     Ok(match rows.next()? {
-        Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         None => None,
     })
 }
@@ -403,7 +438,7 @@ pub(crate) fn delete_change(conn: &Connection, seq: i64) -> Result<(), CoreError
 pub(crate) fn project_changes(conn: &Connection, project_id: &str, limit: u32) -> Result<Vec<TaskChange>, CoreError> {
     let changes = conn
         .prepare_cached(
-            "SELECT c.task_id, c.at, c.field, c.old_value, c.new_value FROM task_change c
+            "SELECT c.task_id, c.at, c.field, c.old_value, c.new_value, c.actor FROM task_change c
              JOIN task t ON t.id = c.task_id WHERE t.project_id = ?1 ORDER BY c.at DESC, c.seq DESC LIMIT ?2",
         )?
         .query_map(params![project_id, limit], |row| {
@@ -413,6 +448,7 @@ pub(crate) fn project_changes(conn: &Connection, project_id: &str, limit: u32) -
                 field: row.get(2)?,
                 old_value: row.get(3)?,
                 new_value: row.get(4)?,
+                actor: row.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -423,7 +459,7 @@ pub(crate) fn project_changes(conn: &Connection, project_id: &str, limit: u32) -
 pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskChange>, CoreError> {
     let order = if task_id.is_some() { "DESC" } else { "ASC" };
     let sql = format!(
-        "SELECT task_id, at, field, old_value, new_value FROM task_change
+        "SELECT task_id, at, field, old_value, new_value, actor FROM task_change
          WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, seq {order}"
     );
     let changes = conn
@@ -435,6 +471,7 @@ pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<V
                 field: row.get(2)?,
                 old_value: row.get(3)?,
                 new_value: row.get(4)?,
+                actor: row.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
