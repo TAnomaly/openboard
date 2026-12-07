@@ -403,17 +403,20 @@ pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
 
 pub fn settings(app: &A) {
     let (window, outer) = modal(app, "Settings", 480);
-    // Two tabs: General, and API (where OpenBoard syncs to).
+    // Three tabs: General, API (where OpenBoard syncs to), and Nextcloud (where files are linked from).
     let body = ui::vbox(10);
     let api = ui::vbox(10);
     api.set_visible(false);
+    let cloud = ui::vbox(10);
+    cloud.set_visible(false);
     let tabs = ui::hbox(6);
     let buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::default();
-    for (index, name) in ["General", "API"].into_iter().enumerate() {
-        let (general, api, all) = (body.clone(), api.clone(), buttons.clone());
+    for (index, name) in ["General", "API", "Nextcloud"].into_iter().enumerate() {
+        let (general, api, cloud, all) = (body.clone(), api.clone(), cloud.clone(), buttons.clone());
         let tab = ui::text_button(name, if index == 0 { "pill on" } else { "pill" }, move || {
             general.set_visible(index == 0);
             api.set_visible(index == 1);
+            cloud.set_visible(index == 2);
             for (i, b) in all.borrow().iter().enumerate() {
                 if i == index { b.add_css_class("ob-on") } else { b.remove_css_class("ob-on") }
             }
@@ -425,7 +428,9 @@ pub fn settings(app: &A) {
     outer.append(&tabs);
     outer.append(&body);
     outer.append(&api);
+    outer.append(&cloud);
     api_tab(app, &api);
+    nextcloud_tab(app, &cloud);
     let (appearance, accent) = {
         let s = app.st.borrow();
         (s.appearance, s.accent.clone())
@@ -880,5 +885,170 @@ fn fill_links(app: &A, list: &gtk::Box, status: &gtk::Label) {
             }
         }
         list.append(&row);
+    }
+}
+
+/// Opens a web address in the browser.
+pub fn open_url(app: &A, url: &str) {
+    gtk::UriLauncher::new(url).launch(Some(&app.win), gio::Cancellable::NONE, |_| {});
+}
+
+/// Nextcloud: connect through the browser, where each person approves with their own account.
+fn nextcloud_tab(app: &A, page: &gtk::Box) {
+    use crate::nextcloud::{self, Account};
+    let saved = Account::load();
+    let url = gtk::Entry::new();
+    url.set_text(&saved.url);
+    url.set_placeholder_text(Some("https://cloud.example.com"));
+    page.append(&field("Server", &url));
+    let lan = gtk::Entry::new();
+    lan.set_text(&saved.lan_address);
+    lan.set_placeholder_text(Some("Optional, like 10.0.0.50"));
+    page.append(&field("Office address", &lan));
+    page.append(&ui::wrapped(
+        "Connect opens Nextcloud in the browser: sign in and grant access. That gives this computer its own app \
+         password, kept beside the settings and readable only by you; you see only the files your account can. \
+         Cards then link files with Add file, and nothing is copied here.",
+        "dim small",
+        60,
+    ));
+    let status = ui::wrapped(
+        &if saved.connected() { format!("Connected as {}.", saved.user) } else { "Not connected.".into() },
+        "dim small",
+        60,
+    );
+    let actions = ui::hbox(8);
+    let (a, line, fields) = (app.clone(), status.clone(), (url.clone(), lan.clone()));
+    actions.append(&ui::text_button("Connect", "pill", move || {
+        let mut account = Account::load();
+        account.url = fields.0.text().trim().trim_end_matches('/').to_string();
+        account.lan_address = fields.1.text().trim().to_string();
+        let (a, line) = (a.clone(), line.clone());
+        line.set_text("Opening Nextcloud…");
+        glib::spawn_future_local(async move {
+            let (url, lan) = (account.url.clone(), account.lan_address.clone());
+            let pending = match gio::spawn_blocking(move || nextcloud::begin(&url, &lan)).await {
+                Ok(Ok(pending)) => pending,
+                Ok(Err(error)) => return line.set_text(&error),
+                Err(_) => return line.set_text("Connecting stopped unexpectedly."),
+            };
+            open_url(&a, &pending.login);
+            line.set_text("Sign in and grant access in the browser; this finishes on its own.");
+            let done = gio::spawn_blocking(move || nextcloud::finish(&pending, &mut account).map(|_| account)).await;
+            match done {
+                Ok(Ok(account)) => line.set_text(&format!("Connected as {}.", account.user)),
+                Ok(Err(error)) => line.set_text(&error),
+                Err(_) => line.set_text("Connecting stopped unexpectedly."),
+            }
+        });
+    }));
+    let line = status.clone();
+    actions.append(&ui::text_button("Disconnect", "pill", move || {
+        let line = line.clone();
+        glib::spawn_future_local(async move {
+            let done = gio::spawn_blocking(|| nextcloud::disconnect(&mut Account::load())).await;
+            line.set_text(match done {
+                Ok(Ok(())) => "Disconnected. The app password is revoked.",
+                Ok(Err(_)) | Err(_) => "Disconnected here; revoke it under Security in Nextcloud too.",
+            });
+        });
+    }));
+    page.append(&actions);
+    page.append(&status);
+}
+
+/// Browse your Nextcloud files; `chosen` gets the picked file or folder and its link.
+pub fn pick_file(app: &A, chosen: impl Fn(String, String) + 'static) {
+    use crate::nextcloud::{self, Account};
+    let (window, body) = modal(app, "Add file", 520);
+    let place = ui::lbl("", "dim small");
+    place.set_xalign(0.0);
+    body.append(&place);
+    let rows = ui::vbox(2);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(380)
+        .child(&rows)
+        .build();
+    body.append(&scroller);
+    window.present();
+
+    type Open = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
+    let open: Open = Rc::default();
+    let chosen: Rc<dyn Fn(String, String)> = Rc::new(chosen);
+    let (handle, weak) = (open.clone(), window.downgrade());
+    *open.borrow_mut() = Some(Rc::new(move |folder: String| {
+        place.set_text(&format!("Files / {}", folder.trim_end_matches('/')));
+        while let Some(child) = rows.first_child() {
+            rows.remove(&child);
+        }
+        rows.append(&ui::lbl("Loading…", "dim"));
+        let (rows, handle, chosen, weak) = (rows.clone(), handle.clone(), chosen.clone(), weak.clone());
+        glib::spawn_future_local(async move {
+            let account = Account::load();
+            let (who, path) = (account.clone(), folder.clone());
+            let listed =
+                gio::spawn_blocking(move || nextcloud::list(&who, &path)).await.unwrap_or(Err("Stopped.".into()));
+            while let Some(child) = rows.first_child() {
+                rows.remove(&child);
+            }
+            let entries = match listed {
+                Ok(entries) => entries,
+                Err(error) => return rows.append(&ui::wrapped(&error, "dim", 60)),
+            };
+            let go = |target: String| {
+                let handle = handle.clone();
+                move || {
+                    if let Some(open) = handle.borrow().clone() {
+                        open(target.clone());
+                    }
+                }
+            };
+            if !folder.is_empty() {
+                let parent =
+                    folder.trim_end_matches('/').rsplit_once('/').map(|(p, _)| format!("{p}/")).unwrap_or_default();
+                rows.append(&ui::button(&ui::lbl("‹ Up", ""), "bare", "", go(parent)));
+            }
+            if entries.is_empty() {
+                rows.append(&ui::lbl("Empty folder.", "dim"));
+            }
+            for entry in entries {
+                let row = ui::hbox(8);
+                let name = ui::lbl(&format!("{}{}", if entry.folder { "▸ " } else { "" }, entry.name), "");
+                name.set_hexpand(true);
+                name.set_xalign(0.0);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                let pick = {
+                    let (chosen, weak, link, title) =
+                        (chosen.clone(), weak.clone(), account.link(&entry), entry.name.clone());
+                    move || {
+                        chosen(title.clone(), link.clone());
+                        if let Some(window) = weak.upgrade() {
+                            window.close();
+                        }
+                    }
+                };
+                if entry.folder {
+                    let opener = ui::button(&name, "bare", "Open folder", go(entry.path.clone()));
+                    opener.set_hexpand(true);
+                    row.append(&opener);
+                    row.append(&ui::text_button("Link", "pill", pick));
+                } else {
+                    let file = ui::button(&name, "bare", "Link this file", pick);
+                    file.set_hexpand(true);
+                    row.append(&file);
+                }
+                rows.append(&row);
+            }
+        });
+    }));
+    // The folder loader holds itself; let it go with the window.
+    let held = open.clone();
+    window.connect_close_request(move |_| {
+        held.borrow_mut().take();
+        glib::Propagation::Proceed
+    });
+    if let Some(open) = open.borrow().clone() {
+        open(String::new());
     }
 }

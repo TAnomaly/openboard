@@ -21,7 +21,8 @@ pub struct Client {
     everyone: bool,
 }
 
-fn base64(bytes: &[u8]) -> String {
+/// Standard base64, for Basic auth.
+pub fn base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
@@ -124,23 +125,30 @@ impl ureq::unversioned::resolver::Resolver for LanFallback {
     }
 }
 
+/// An HTTP agent that reports error statuses as responses, and, given an office address, falls back to it
+/// when the server's name doesn't resolve (TLS still checks the name).
+pub fn agent(lan_address: &str) -> Result<ureq::Agent, CoreError> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        // WebDAV (Nextcloud) lists folders with PROPFIND.
+        .allow_non_standard_methods(true)
+        .build();
+    let lan = lan_address.trim();
+    if lan.is_empty() {
+        return Ok(config.into());
+    }
+    let lan = lan.parse().map_err(|_| CoreError::invalid(format!("'{lan}' is not an IP address.")))?;
+    Ok(ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), LanFallback(lan)))
+}
+
 impl Client {
     pub fn new(settings: &Settings) -> Result<Self, CoreError> {
         let url = settings.url.trim().trim_end_matches('/');
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err(CoreError::invalid(format!("'{url}' is not a server address. Use https://…")));
         }
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build();
-        let lan = settings.lan_address.trim();
-        let agent = if lan.is_empty() {
-            config.into()
-        } else {
-            let lan = lan.parse().map_err(|_| CoreError::invalid(format!("'{lan}' is not an IP address.")))?;
-            ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), LanFallback(lan))
-        };
+        let agent = agent(&settings.lan_address)?;
         let auth = format!("Basic {}", base64(format!("apikey:{}", settings.token()?).as_bytes()));
         Ok(Client { agent, base: url.to_string(), auth, me: Cell::new(0), everyone: settings.everyone })
     }

@@ -302,8 +302,28 @@ pub fn build(app: &A) {
         sub_items(app, &what, &task, &body);
         time_section(app, &what, &task, &body);
 
-        let notes_title = ui::lbl("Notes", "strong small");
+        let notes_title = ui::hbox(8);
         notes_title.set_margin_top(8);
+        let notes_label = ui::lbl("Notes", "strong small");
+        notes_label.set_hexpand(true);
+        notes_label.set_xalign(0.0);
+        notes_title.append(&notes_label);
+        // Links a Nextcloud file into the notes, once Settings › Nextcloud is connected.
+        if crate::nextcloud::Account::load().connected() {
+            let (a, tid, view) = (app.clone(), id.clone(), notes_view.clone());
+            notes_title.append(&ui::text_button("Add file", "pill", move || {
+                let (b, tid, view) = (a.clone(), tid.clone(), view.clone());
+                crate::dialogs::pick_file(&a, move |name, link| {
+                    let mut text = notes_text(&view);
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("[{}]({link})", name.replace(['[', ']'], "")));
+                    view.buffer().set_text(&text);
+                    b.edit_task(&tid, |t| t.notes = text);
+                });
+            }));
+        }
         body.append(&notes_title);
         notes_view.set_wrap_mode(gtk::WrapMode::WordChar);
         notes_view.add_css_class("ob-plain");

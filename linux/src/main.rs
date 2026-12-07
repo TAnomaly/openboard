@@ -8,6 +8,7 @@ mod assets;
 mod dialogs;
 mod icons;
 mod markdown;
+mod nextcloud;
 mod notify;
 mod pages;
 mod panel;
