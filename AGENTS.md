@@ -63,7 +63,7 @@ can undo in the app.
 
 ## OpenProject
 
-`op sync` works both ways. Every open work package assigned to you comes in, into a project per
+`op sync` works both ways. Every open work package assigned to you comes in (with `"everyone": true` in the settings file, every work package you can see), into a project per
 OpenProject project, labeled "OpenProject". A task you give that label in a linked project goes
 out as a new work package assigned to you. Title, notes, lane (status), priority, type, due date,
 estimate, and parent then sync field by field. A field changed on both sides keeps the later

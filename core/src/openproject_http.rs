@@ -18,6 +18,7 @@ pub struct Client {
     base: String,
     auth: String,
     me: Cell<i64>,
+    everyone: bool,
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -114,7 +115,7 @@ impl Client {
             .build()
             .into();
         let auth = format!("Basic {}", base64(format!("apikey:{}", settings.token()?).as_bytes()));
-        Ok(Client { agent, base: url.to_string(), auth, me: Cell::new(0) })
+        Ok(Client { agent, base: url.to_string(), auth, me: Cell::new(0), everyone: settings.everyone })
     }
 
     fn call(
@@ -207,10 +208,14 @@ impl Remote for Client {
     }
 
     fn assigned_open(&self) -> Result<Vec<WorkPackage>, CoreError> {
-        let filters = json!([
-            { "assignee": { "operator": "=", "values": ["me"] } },
-            { "status": { "operator": "o", "values": null } }
-        ]);
+        let filters = if self.everyone {
+            json!([{ "status": { "operator": "*", "values": null } }])
+        } else {
+            json!([
+                { "assignee": { "operator": "=", "values": ["me"] } },
+                { "status": { "operator": "o", "values": null } }
+            ])
+        };
         Ok(self.elements("/api/v3/work_packages", &filters)?.iter().filter_map(work_package).collect())
     }
 
@@ -273,11 +278,15 @@ impl Remote for Client {
         let mut entries = Vec::new();
         for chunk in ids.chunks(100) {
             let values: Vec<String> = chunk.iter().map(i64::to_string).collect();
-            let filters = json!([
-                { "user": { "operator": "=", "values": ["me"] } },
-                { "work_package": { "operator": "=", "values": values } }
-            ]);
-            for v in self.elements("/api/v3/time_entries", &filters)? {
+            let me = json!({ "user": { "operator": "=", "values": ["me"] } });
+            // OpenProject 17+ logs time on a polymorphic entity; older servers only know `work_package`.
+            let current = json!([me, { "entity_type": { "operator": "=", "values": ["WorkPackage"] } },
+                { "entity_id": { "operator": "=", "values": values } }]);
+            let legacy = json!([me, { "work_package": { "operator": "=", "values": values } }]);
+            let found = self
+                .elements("/api/v3/time_entries", &current)
+                .or_else(|_| self.elements("/api/v3/time_entries", &legacy))?;
+            for v in found {
                 let links = &v["_links"];
                 let Some(work_package) = id_of(&links["workPackage"]).or_else(|| id_of(&links["entity"])) else {
                     continue;

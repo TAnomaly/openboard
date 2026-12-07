@@ -133,6 +133,9 @@ pub struct Settings {
     pub token_file: String,
     #[serde(default = "default_label")]
     pub label: String,
+    /// Take in every work package you can see, not only the open ones assigned to you.
+    #[serde(default)]
+    pub everyone: bool,
 }
 
 fn default_label() -> String {
@@ -192,7 +195,8 @@ impl Settings {
         {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
             file.write_all(token.trim().as_bytes())?;
         }
         #[cfg(not(unix))]
@@ -223,6 +227,8 @@ fn has_any(name: &str, words: &[&str]) -> bool {
 
 const DOING_WORDS: [&str; 5] = ["progress", "devam", "işlem", "doing", "çalış"];
 const WAITING_WORDS: [&str; 4] = ["hold", "bekle", "backlog", "later"];
+// Servers may leave `isClosed` off a status named "Closed", so the name counts too.
+const DONE_WORDS: [&str; 5] = ["closed", "kapal", "done", "bitti", "tamam"];
 
 /// The lane a server status lands in: a lane with the status's name, else by kind of status.
 pub fn lane_for_status(status: i64, catalog: &Catalog, lanes: &[Lane]) -> Option<String> {
@@ -233,7 +239,7 @@ pub fn lane_for_status(status: i64, catalog: &Catalog, lanes: &[Lane]) -> Option
         return Some(lane.id.clone());
     }
     let wanted = match named {
-        Some(s) if s.closed => TaskStatus::Done,
+        Some(s) if s.closed || has_any(&s.name, &DONE_WORDS) => TaskStatus::Done,
         Some(s) if has_any(&s.name, &DOING_WORDS) => TaskStatus::Doing,
         Some(s) if has_any(&s.name, &WAITING_WORDS) => TaskStatus::Backlog,
         _ => TaskStatus::Todo,
@@ -250,10 +256,9 @@ pub fn status_for_lane(lane: &Lane, catalog: &Catalog) -> i64 {
     }
     let default = statuses.iter().find(|s| s.default).or(statuses.first()).map_or(0, |s| s.id);
     let found = match lane.status {
-        TaskStatus::Done => statuses
-            .iter()
-            .find(|s| s.closed && has_any(&s.name, &["closed", "kapal", "done", "bitti", "tamam"]))
-            .or_else(|| statuses.iter().find(|s| s.closed)),
+        TaskStatus::Done => {
+            statuses.iter().find(|s| has_any(&s.name, &DONE_WORDS)).or_else(|| statuses.iter().find(|s| s.closed))
+        }
         TaskStatus::Doing => statuses.iter().find(|s| !s.closed && has_any(&s.name, &DOING_WORDS)),
         TaskStatus::Backlog | TaskStatus::Todo => None,
     };

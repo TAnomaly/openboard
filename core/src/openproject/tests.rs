@@ -4,7 +4,7 @@ use crate::store::IN_MEMORY;
 use std::sync::Arc;
 
 fn settings() -> Settings {
-    Settings { url: String::new(), token_file: String::new(), label: "OpenProject".into() }
+    Settings { url: String::new(), token_file: String::new(), label: "OpenProject".into(), everyone: false }
 }
 
 fn store() -> Arc<ProjectStore> {
@@ -237,4 +237,15 @@ fn priorities_map_by_rank_both_ways() {
         assert_eq!(local_priority(remote_priority(p, &catalog), &catalog), p);
     }
     assert_eq!(remote_priority(Priority::Medium, &catalog), 8);
+}
+
+#[test]
+fn a_status_named_closed_is_done_even_without_is_closed() {
+    let mut catalog = super::fake::catalog();
+    catalog.statuses.iter_mut().find(|s| s.name == "Closed").unwrap().closed = false;
+    let lane =
+        |name: &str, status| Lane { id: name.into(), project_id: "p".into(), name: name.into(), status, sort_order: 0 };
+    let lanes = [lane("To Do", TaskStatus::Todo), lane("Done", TaskStatus::Done)];
+    assert_eq!(lane_for_status(12, &catalog, &lanes).as_deref(), Some("Done"));
+    assert_eq!(status_for_lane(&lane("Bitti", TaskStatus::Done), &catalog), 12, "not Rejected");
 }
