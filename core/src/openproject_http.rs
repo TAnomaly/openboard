@@ -103,17 +103,43 @@ fn body(fields: &Fields, changed: &[&str]) -> Value {
     body
 }
 
+/// Resolves names as usual, and to the office address when that fails.
+#[derive(Debug)]
+struct LanFallback(std::net::IpAddr);
+
+impl ureq::unversioned::resolver::Resolver for LanFallback {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout).or_else(|_| {
+            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
+            let mut found = self.empty();
+            found.push(std::net::SocketAddr::new(self.0, port));
+            Ok(found)
+        })
+    }
+}
+
 impl Client {
     pub fn new(settings: &Settings) -> Result<Self, CoreError> {
         let url = settings.url.trim().trim_end_matches('/');
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err(CoreError::invalid(format!("'{url}' is not a server address. Use https://…")));
         }
-        let agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
-            .build()
-            .into();
+            .build();
+        let lan = settings.lan_address.trim();
+        let agent = if lan.is_empty() {
+            config.into()
+        } else {
+            let lan = lan.parse().map_err(|_| CoreError::invalid(format!("'{lan}' is not an IP address.")))?;
+            ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), LanFallback(lan))
+        };
         let auth = format!("Basic {}", base64(format!("apikey:{}", settings.token()?).as_bytes()));
         Ok(Client { agent, base: url.to_string(), auth, me: Cell::new(0), everyone: settings.everyone })
     }
@@ -420,5 +446,20 @@ mod tests {
         assert!(sent["_links"]["parent"]["href"].is_null());
         assert_eq!(sent["estimatedTime"], "PT2H30M");
         assert!(sent.get("subject").is_none(), "only changed fields go out");
+    }
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use ureq::unversioned::resolver::Resolver;
+
+    #[test]
+    fn an_unknown_name_falls_back_to_the_office_address() {
+        let fallback = super::LanFallback("192.168.1.20".parse().unwrap());
+        let uri: ureq::http::Uri = "https://openboard-test.invalid/api/v3".parse().unwrap();
+        let config = ureq::Agent::config_builder().build();
+        let timeout = ureq::unversioned::transport::NextTimeout::default();
+        let found = fallback.resolve(&uri, &config, timeout).unwrap();
+        assert_eq!(found.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["192.168.1.20:443"]);
     }
 }

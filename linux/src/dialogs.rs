@@ -751,10 +751,21 @@ fn api_tab(app: &A, page: &gtk::Box) {
     label.set_text(if saved.label.is_empty() { "OpenProject" } else { &saved.label });
     page.append(&field("Sync label", &label));
 
+    let lan = gtk::Entry::new();
+    lan.set_text(&saved.lan_address);
+    lan.set_placeholder_text(Some("Optional, like 192.168.1.20"));
+    page.append(&field("Office address", &lan));
+    page.append(&ui::wrapped(
+        "The server's IP on the office network, used when its name doesn't resolve (a VPN off).",
+        "dim small",
+        60,
+    ));
+
     let status =
         ui::wrapped(if saved.url.is_empty() { "Not set up." } else { "Saved. Test to sign in." }, "dim small", 60);
     let actions = ui::hbox(8);
-    let (a, status_line, fields) = (app.clone(), status.clone(), (url.clone(), token.clone(), label.clone()));
+    let (a, status_line, fields) =
+        (app.clone(), status.clone(), (url.clone(), token.clone(), label.clone(), lan.clone()));
     actions.append(&ui::text_button("Save and test", "pill", move || {
         let mut settings = Settings::load().unwrap_or_default();
         settings.url = fields.0.text().trim().trim_end_matches('/').to_string();
@@ -762,6 +773,7 @@ fn api_tab(app: &A, page: &gtk::Box) {
         if settings.label.is_empty() {
             settings.label = "OpenProject".into();
         }
+        settings.lan_address = fields.3.text().trim().to_string();
         let pasted = fields.1.text().trim().to_string();
         let written = if pasted.is_empty() { Ok(()) } else { settings.save_token(&pasted) };
         if settings.token_file.is_empty() {

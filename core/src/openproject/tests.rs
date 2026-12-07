@@ -4,7 +4,13 @@ use crate::store::IN_MEMORY;
 use std::sync::Arc;
 
 fn settings() -> Settings {
-    Settings { url: String::new(), token_file: String::new(), label: "OpenProject".into(), everyone: false }
+    Settings {
+        url: String::new(),
+        token_file: String::new(),
+        label: "OpenProject".into(),
+        everyone: false,
+        lan_address: String::new(),
+    }
 }
 
 fn store() -> Arc<ProjectStore> {
