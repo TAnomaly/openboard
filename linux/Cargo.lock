@@ -880,10 +880,12 @@ dependencies = [
 
 [[package]]
 name = "openboard-linux"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "gtk4",
  "openboard-core",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

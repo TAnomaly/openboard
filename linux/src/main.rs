@@ -15,6 +15,7 @@ mod pickers;
 mod sidebar;
 mod sync;
 mod ui;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -136,6 +137,10 @@ pub struct App {
     pub sync: Option<Arc<sync::Sync>>,
     /// The sync line the sidebar last showed.
     pub sync_shown: RefCell<String>,
+    /// A newer release, once the background check finds one.
+    pub update: Arc<std::sync::Mutex<Option<update::Update>>>,
+    /// The update the sidebar last showed (its version), so the tick redraws when one turns up.
+    pub update_shown: RefCell<String>,
 }
 
 pub type A = Rc<App>;
@@ -542,6 +547,8 @@ fn build(application: &gtk::Application) {
         system,
         sync: background_sync,
         sync_shown: RefCell::new(String::new()),
+        update: update::start(),
+        update_shown: RefCell::new(String::new()),
     });
 
     if let Some(system) = &app.system {
@@ -637,6 +644,18 @@ fn build(application: &gtk::Application) {
         if let Some(sync) = &a.sync
             && *a.sync_shown.borrow() != sync.note()
         {
+            a.refresh();
+        }
+        let offered = a.update.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|u| u.version.clone());
+        if let Some(version) = offered
+            && *a.update_shown.borrow() != version
+        {
+            notify::send(
+                &a,
+                "update",
+                &format!("OpenBoard {version} is out"),
+                "Click Update in the sidebar to install it.",
+            );
             a.refresh();
         }
         if let Some(sync) = &a.sync {
