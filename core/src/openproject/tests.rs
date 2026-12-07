@@ -282,3 +282,38 @@ fn renamed_server_statuses_dont_move_cards_back_out() {
     let state = server.state.borrow();
     assert_eq!((state.packages[&rejected].fields.status, state.packages[&on_hold].fields.status), (14, 13));
 }
+
+#[test]
+fn headings_become_modules_and_assignees_labels() {
+    let (server, store) = (Server::new(), store());
+    let heading = server.add("Tedarik Süreci", new_fields());
+    let middle = server.add("Patent", Fields { parent: Some(heading), ..new_fields() });
+    let leaf = server.add("BOM", Fields { parent: Some(middle), ..new_fields() });
+    let alone = server.add("Loose end", new_fields());
+    server.state.borrow_mut().packages.get_mut(&leaf).unwrap().assignee = Some("Dilek Çelik".into());
+    sync(&store, &server, &settings()).unwrap();
+
+    let project = only_project(&store);
+    let module_of = |wp| {
+        let id = task_for(&store, wp).module_id;
+        store.modules(project.id.clone()).unwrap().into_iter().find(|m| Some(&m.id) == id.as_ref()).map(|m| m.name)
+    };
+    assert_eq!(module_of(heading).as_deref(), Some("Tedarik Süreci"));
+    assert_eq!(module_of(leaf).as_deref(), Some("Tedarik Süreci"), "the top heading, not the nearest parent");
+    assert_eq!(module_of(alone), None);
+    let names = |wp| {
+        let labels = store.labels(project.id.clone()).unwrap();
+        let ids = task_for(&store, wp).label_ids;
+        let mut names: Vec<String> = labels.into_iter().filter(|l| ids.contains(&l.id)).map(|l| l.name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(leaf), ["@Dilek Çelik", "OpenProject"]);
+
+    // Reassigned on the server: the old name goes, the new one comes; nothing is sent back.
+    server.edit(leaf, i64::MAX / 2, |_| {});
+    server.state.borrow_mut().packages.get_mut(&leaf).unwrap().assignee = Some("Merve Özalp".into());
+    sync(&store, &server, &settings()).unwrap();
+    assert_eq!(names(leaf), ["@Merve Özalp", "OpenProject"]);
+    assert!(server.state.borrow().updates.is_empty());
+}

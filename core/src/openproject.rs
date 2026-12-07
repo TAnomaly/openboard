@@ -68,6 +68,8 @@ pub struct WorkPackage {
     /// Last change on the server, Unix milliseconds.
     pub updated_at: i64,
     pub fields: Fields,
+    /// Who it is assigned to, by name; shown on the card, never sent back.
+    pub assignee: Option<String>,
 }
 
 /// A status, priority, or type.
@@ -707,7 +709,70 @@ impl<R: Remote> Sync<'_, R> {
                 self.report.errors.push(format!("#{}: {error}", wp.id));
             }
         }
+        self.people_and_headings(&all, &fetched)
+    }
+
+    /// What the server knows about each card that OpenBoard has no field for: who it is assigned to, as an
+    /// "@Name" label, and the top summary task above it, as its module. Both follow the server only.
+    fn people_and_headings(&mut self, links: &[Link], fetched: &HashMap<i64, WorkPackage>) -> Result<(), CoreError> {
+        let parents: HashSet<i64> = fetched.values().filter_map(|wp| wp.fields.parent).collect();
+        for link in links {
+            let Some(wp) = fetched.get(&link.remote_id) else { continue };
+            let mut root = wp;
+            // Bounded, in case the server ever hands back a parent loop.
+            for _ in 0..32 {
+                match root.fields.parent.and_then(|id| fetched.get(&id)) {
+                    Some(parent) => root = parent,
+                    None => break,
+                }
+            }
+            let heading = Some(root.fields.subject.trim())
+                .filter(|name| !name.is_empty() && (root.id != wp.id || parents.contains(&wp.id)));
+            let Ok(mut task) = self.store.task(link.task_id.clone()) else { continue };
+            let module = match heading {
+                Some(name) => Some(self.module_named(&task.project_id, name)?),
+                None => None,
+            };
+            if task.module_id != module {
+                task.module_id = module;
+                task = self.store.update_task(task)?;
+            }
+            let people: HashSet<String> = self
+                .store
+                .labels(task.project_id.clone())?
+                .into_iter()
+                .filter(|label| label.name.starts_with('@'))
+                .map(|label| label.id)
+                .collect();
+            let mut wanted: Vec<String> = task.label_ids.iter().filter(|id| !people.contains(*id)).cloned().collect();
+            if let Some(name) = wp.assignee.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                wanted.push(self.label_named(&task.project_id, &format!("@{name}"))?);
+            }
+            if wanted.iter().collect::<HashSet<_>>() != task.label_ids.iter().collect::<HashSet<_>>() {
+                self.store.set_task_labels(task.id, wanted)?;
+            }
+        }
         Ok(())
+    }
+
+    fn module_named(&self, project_id: &str, name: &str) -> Result<String, CoreError> {
+        let modules = self.store.modules(project_id.to_string())?;
+        if let Some(module) = modules.iter().find(|m| m.name == name) {
+            return Ok(module.id.clone());
+        }
+        Ok(self.store.create_module(project_id.to_string(), name.to_string(), String::new())?.id)
+    }
+
+    fn label_named(&self, project_id: &str, name: &str) -> Result<String, CoreError> {
+        let labels = self.store.labels(project_id.to_string())?;
+        if let Some(label) = labels.iter().find(|l| l.name == name) {
+            return Ok(label.id.clone());
+        }
+        // One color per person, the same in every project.
+        let colors = crate::model::PROJECT_COLORS;
+        let color =
+            colors[name.bytes().fold(0usize, |sum, b| sum.wrapping_mul(31).wrapping_add(b as usize)) % colors.len()];
+        Ok(self.store.create_label(project_id.to_string(), name.to_string(), color.into())?.id)
     }
 
     fn reconcile_one(

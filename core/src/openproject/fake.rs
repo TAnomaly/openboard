@@ -78,6 +78,7 @@ impl Server {
             project: 8,
             updated_at: state.clock,
             fields: Fields { subject: subject.into(), ..fields },
+            assignee: None,
         };
         state.packages.insert(id, wp);
         id
@@ -173,6 +174,7 @@ impl Remote for Server {
             project,
             updated_at: state.clock,
             fields: fields.clone(),
+            assignee: None,
         };
         state.packages.insert(wp.id, wp.clone());
         Ok(wp)

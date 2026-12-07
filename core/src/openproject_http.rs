@@ -55,6 +55,7 @@ fn work_package(v: &Value) -> Option<WorkPackage> {
         lock_version: v["lockVersion"].as_i64().unwrap_or(0),
         project: id_of(&links["project"])?,
         updated_at: v["updatedAt"].as_str().and_then(iso_millis).unwrap_or(0),
+        assignee: links["assignee"]["title"].as_str().map(str::to_string),
         fields: Fields {
             subject: v["subject"].as_str().unwrap_or("").to_string(),
             // OpenProject stores line breaks as \r\n; the board keeps \n.
