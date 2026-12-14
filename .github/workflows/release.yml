@@ -47,10 +47,9 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "OpenBoard ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "OpenBoard ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag || gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
 
   linux:
-    needs: dmg
     # The oldest Ubuntu with GTK 4.12, so the binary runs on it and everything newer.
     runs-on: ubuntu-24.04
     permissions:
@@ -73,10 +72,9 @@ jobs:
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag 2>/dev/null || true; gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
 
   windows:
-    needs: dmg
     # The app is GTK 4 built with MSYS2's MinGW toolchain; the zip carries the DLLs it needs.
     runs-on: windows-2025
     permissions:
@@ -105,7 +103,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.zip
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag 2>/dev/null || true; gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
 
   site:
     needs: dmg
