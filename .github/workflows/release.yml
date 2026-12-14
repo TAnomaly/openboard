@@ -92,7 +92,7 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\GTK4_Gvsbuild_2026.10.0_x64.zip" C:\gtk-build\gtk\x64\release
           Add-Content $env:GITHUB_PATH "C:\gtk-build\gtk\x64\release\bin"
           Add-Content $env:GITHUB_ENV "PKG_CONFIG_PATH=C:\gtk-build\gtk\x64\release\lib\pkgconfig"
-                    pkg-config --modversion gtk4 C:\gtk-build\gtk\x64\release\bin\pkg-config.exe --modversion gtk4
+                    C:\gtk-build\gtk\x64\release\bin\pkg-config.exe --modversion gtk4
       - name: Test and build
         shell: bash
         working-directory: linux
