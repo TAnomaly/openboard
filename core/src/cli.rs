@@ -82,11 +82,18 @@ fn take_store_option(args: &mut Vec<String>) -> Option<String> {
 
 /// The store the app and the command share when no other path is given.
 pub fn default_store() -> String {
-    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
     #[cfg(target_os = "macos")]
-    let path = home.join("Library/Application Support/OpenBoard/OpenBoard.sqlite");
+    let path = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Library/Application Support/OpenBoard/OpenBoard.sqlite");
+    // Windows: %LOCALAPPDATA%, next to the other per-user app data.
+    #[cfg(windows)]
+    let path = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("OpenBoard/OpenBoard.sqlite");
     // Elsewhere the XDG data folder, `~/.local/share` unless `XDG_DATA_HOME` names another.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+    #[cfg(not(any(target_os = "macos", windows)))]
     let path = std::env::var("XDG_DATA_HOME")
         .ok()
         .map(PathBuf::from)

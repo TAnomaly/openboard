@@ -153,13 +153,20 @@ fn default_label() -> String {
 }
 
 pub fn settings_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-    std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("openboard/openproject.json")
+    // Windows: %APPDATA%\openboard, beside the roaming app data.
+    #[cfg(windows)]
+    let dir = std::env::var("APPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("openboard");
+    #[cfg(not(windows))]
+    let dir = {
+        let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join("openboard")
+    };
+    dir.join("openproject.json")
 }
 
 pub fn expand_home(path: &str) -> String {

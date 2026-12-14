@@ -46,6 +46,10 @@ fn agent() -> ureq::Agent {
 }
 
 pub fn check() -> Option<Update> {
+    // Windows builds ship as a zip the in-app updater doesn't unpack: update by reinstalling.
+    if cfg!(windows) {
+        return None;
+    }
     let mut response = agent().get(LATEST).header("User-Agent", "OpenBoard").call().ok()?;
     let release: serde_json::Value = serde_json::from_str(&response.body_mut().read_to_string().ok()?).ok()?;
     offered(&release, env!("CARGO_PKG_VERSION"))

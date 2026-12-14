@@ -695,6 +695,26 @@ fn build(application: &gtk::Application) {
     win.present();
 }
 
+/// Windows zip: GTK's runtime files sit beside the executable (see `windows/package.sh`). Points
+/// GTK at them unless the environment already does.
+#[cfg(windows)]
+fn bundled_runtime() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.to_path_buf())) else {
+        return;
+    };
+    for (var, rel) in [
+        ("GDK_PIXBUF_MODULE_FILE", "lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"),
+        ("FONTCONFIG_FILE", "etc/fonts/fonts.conf"),
+        ("GSETTINGS_SCHEMA_DIR", "share/glib-2.0/schemas"),
+    ] {
+        let path = dir.join(rel);
+        if std::env::var_os(var).is_none() && path.exists() {
+            // Safe here too: still before GTK or any thread starts.
+            unsafe { std::env::set_var(var, path) };
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
@@ -707,6 +727,8 @@ fn main() -> glib::ExitCode {
         // Safe here: the first thing the process does, before GTK or any thread starts.
         unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
     }
+    #[cfg(windows)]
+    bundled_runtime();
     assets::load_font();
     // Every window, dialogs too, carries the app id, so the desktop file and window rules match.
     glib::set_prgname(Some("io.github.igorsyrbu.OpenBoard"));

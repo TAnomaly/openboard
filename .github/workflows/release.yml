@@ -75,6 +75,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz
 
+  windows:
+    needs: dmg
+    # The app is GTK 4 built with MSYS2's MinGW toolchain; the zip carries the DLLs it needs.
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: GTK 4 and Rust in MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-gtk4 mingw-w64-x86_64-rust
+            mingw-w64-x86_64-pkgconf zip
+      - name: Test and build
+        shell: msys2 {0}
+        working-directory: linux
+        run: cargo test --locked && cargo build --release --locked
+      - name: Pack
+        shell: msys2 {0}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          linux/windows/package.sh "$version" dist
+          cp "dist/OpenBoard-$version-windows-x86_64.zip" dist/OpenBoard-windows-x86_64.zip
+      - name: Attach to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.zip
+
   site:
     needs: dmg
     uses: ./.github/workflows/pages.yml
