@@ -57,6 +57,31 @@ fn line_spans(line: &[char], in_fence: &mut bool) -> Vec<Span> {
     spans
 }
 
+/// How many characters of a list line come before its text (indent, bullet or number, checkbox), so
+/// wrapped lines can hang under the text. `None` for other lines.
+fn list_prefix(line: &[char]) -> Option<usize> {
+    let indent = line.iter().take_while(|c| **c == ' ').count();
+    let rest = &line[indent..];
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    let marker = match rest {
+        ['-' | '*' | '+', ' ', ..] => 2,
+        _ if digits > 0 && rest.get(digits) == Some(&'.') && rest.get(digits + 1) == Some(&' ') => digits + 2,
+        _ => return None,
+    };
+    let boxed = matches!(rest.get(marker..marker + 4), Some(['[', ' ' | 'x' | 'X', ']', ' ']));
+    Some(indent + marker + if boxed { 4 } else { 0 })
+}
+
+/// A tag that hangs wrapped lines `width` pixels in, made once per width (a negative indent
+/// alone hangs in GTK; a left margin would push the first line in too).
+fn hanging_tag(buffer: &gtk::TextBuffer, width: i32) -> String {
+    let name = format!("hang-{width}");
+    if buffer.tag_table().lookup(&name).is_none() {
+        buffer.tag_table().add(&gtk::TextTag::builder().name(&name).indent(-width).build());
+    }
+    name
+}
+
 /// A run between two marks `width` wide; returns where to read on.
 fn wrap(spans: &mut Vec<Span>, open: usize, close: usize, width: usize, tag: &'static str) -> usize {
     spans.push((open, open + width, "hide"));
@@ -93,10 +118,37 @@ fn inline(line: &[char], from: usize, spans: &mut Vec<Span>) {
                     k + 1
                 })
             }),
+            // A bare web address, as pasted from Nextcloud or a browser.
+            'h' if !word_before && web_at(line, i) => {
+                let end = (i..n).find(|at| line[*at].is_whitespace()).unwrap_or(n);
+                spans.push((i, end, "link"));
+                Some(end)
+            }
             _ => None,
         };
         i = next.unwrap_or(i + 1);
     }
+}
+
+fn web_at(line: &[char], at: usize) -> bool {
+    ["https://", "http://"].iter().any(|p| line[at..].iter().take(p.len()).copied().eq(p.chars()))
+}
+
+/// The web address under `column` of a line: a `[text](url)` link's url, or a bare address. Only
+/// http and https, so a note can't make a click run something on this computer.
+pub fn url_at(line: &str, column: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans = Vec::new();
+    inline(&chars, 0, &mut spans);
+    let (start, end, _) = spans.into_iter().find(|(s, e, tag)| *tag == "link" && (*s..*e).contains(&column))?;
+    let url: String = if chars.get(end) == Some(&']') {
+        let close = (end + 2..chars.len()).find(|at| chars[*at] == ')')?;
+        chars[end + 2..close].iter().collect()
+    } else {
+        chars[start..end].iter().collect()
+    };
+    let url = url.trim().to_string();
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
 fn restyle(view: &gtk::TextView, focused: bool) {
@@ -107,6 +159,22 @@ fn restyle(view: &gtk::TextView, focused: bool) {
     let mut in_fence = false;
     for (number, line) in buffer.text(&start, &end, true).split('\n').enumerate() {
         let chars: Vec<char> = line.chars().collect();
+        if !in_fence
+            && let Some(prefix) = list_prefix(&chars)
+            && let (Some(from), Some(to)) = (
+                buffer.iter_at_line_offset(number as i32, 0),
+                buffer.iter_at_line_offset(number as i32, chars.len() as i32),
+            )
+        {
+            // The checkbox is drawn in the code font, so measure the prefix as it shows.
+            let text: String = chars[..prefix].iter().collect();
+            let layout = view.create_pango_layout(None);
+            match text.find('[') {
+                Some(at) => layout.set_markup(&format!("{}<tt>{}</tt>", &text[..at], &text[at..])),
+                None => layout.set_text(&text),
+            }
+            buffer.apply_tag_by_name(&hanging_tag(&buffer, layout.pixel_size().0), &from, &to);
+        }
         for (from, to, tag) in line_spans(&chars, &mut in_fence) {
             if from >= to || (tag == "hide" && caret == Some(number as i32)) {
                 continue;
@@ -188,12 +256,44 @@ pub fn attach(view: &gtk::TextView) {
         glib::Propagation::Stop
     });
     view.add_controller(keys);
+
+    // Ctrl+click opens a link in the browser; a plain click still just places the caret.
+    let click = gtk::GestureClick::new();
+    let target = view.clone();
+    click.connect_released(move |gesture, _, x, y| {
+        if !gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+            return;
+        }
+        let (bx, by) = target.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let Some(at) = target.iter_at_location(bx, by) else { return };
+        let buffer = target.buffer();
+        let start = buffer.iter_at_line(at.line()).unwrap_or(at);
+        let mut end = start;
+        end.forward_to_line_end();
+        if let Some(url) = url_at(&buffer.text(&start, &end, true), at.line_offset() as usize) {
+            let window = target.root().and_downcast::<gtk::Window>();
+            gtk::UriLauncher::new(&url).launch(window.as_ref(), gtk::gio::Cancellable::NONE, |_| {});
+        }
+    });
+    view.add_controller(click);
+    view.set_tooltip_text(Some("Ctrl+click a link to open it"));
     restyle(view, false);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_under_the_pointer_open_only_web_addresses() {
+        let line = "Drawing: [frame v3](https://cloud.example/f/42) or https://cloud.example/s/abc end";
+        assert_eq!(url_at(line, 12).as_deref(), Some("https://cloud.example/f/42"));
+        assert_eq!(url_at(line, 52).as_deref(), Some("https://cloud.example/s/abc"));
+        assert_eq!(url_at(line, 2), None);
+        assert_eq!(url_at("[run](file:///bin/sh)", 2), None, "no other schemes");
+        assert_eq!(url_at("see https://a.b", 1), None);
+        assert!(spans("Paylaşım: https://x.y/s").contains(&(10, 23, "link")));
+    }
 
     fn spans(line: &str) -> Vec<Span> {
         line_spans(&line.chars().collect::<Vec<_>>(), &mut false)
@@ -212,6 +312,16 @@ mod tests {
         assert_eq!(spans("[a](u)"), vec![(0, 1, "hide"), (1, 2, "link"), (2, 6, "hide")]);
         assert!(spans("snake_case_name and 2 * 3 * 4").is_empty());
         assert!(spans("an open ** mark").is_empty());
+    }
+
+    #[test]
+    fn list_lines_know_where_their_text_starts() {
+        let prefix = |line: &str| list_prefix(&line.chars().collect::<Vec<_>>());
+        assert_eq!(prefix("- item"), Some(2));
+        assert_eq!(prefix("  - [x] done"), Some(8));
+        assert_eq!(prefix("12. step"), Some(4));
+        assert_eq!(prefix("-not a list"), None);
+        assert_eq!(prefix("plain"), None);
     }
 
     #[test]
