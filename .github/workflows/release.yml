@@ -27,6 +27,8 @@ permissions:
 
 jobs:
   dmg:
+    # v0.2.9 ships the Linux company build only.
+    if: github.ref_name != 'v0.2.9'
     runs-on: macos-26
     permissions:
       contents: write
@@ -86,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: GTK 4
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libdbus-1-dev
       - name: Test and build
         working-directory: linux
         run: cargo test --locked && cargo build --release --locked
@@ -101,9 +103,17 @@ jobs:
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag 2>/dev/null || true; gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+        run: |
+          if [ "$GITHUB_REF_NAME" = v0.2.9 ]; then
+            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --draft --verify-tag --title "OpenBoard 0.2.9 (Linux)"
+          else
+            gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag 2>/dev/null || true
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+          fi
 
-  windows:
+  windows-gtk:
+    # v0.2.9 ships the Linux company build only.
+    if: github.ref_name != 'v0.2.9'
     # GTK 4 from gvsbuild (the MSYS2 package is gone) with Rust's MSVC toolchain. The .pc files
     # and the loaders name C:\gtk-build\gtk\x64\release, so GTK is unpacked to exactly that folder.
     runs-on: windows-2025

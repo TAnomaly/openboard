@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "openboard-linux"
-version = "0.2.9-preview.1"
+version = "0.2.9"
 dependencies = [
  "gtk4",
  "openboard-core",
