@@ -2,7 +2,7 @@
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use openboard_core::{AgentSession, Lane, Module, TaskItem, TaskLabel};
+use openboard_core::{AgentSession, Lane, Module, OutsideLink, TaskItem, TaskLabel};
 
 use crate::A;
 use crate::ui::{self, Glyph, Rgb};
@@ -25,6 +25,8 @@ pub struct Key {
     /// Who holds the item, redrawn in place: a claim mustn't rebuild the panel under unsaved notes.
     agent: (String, AgentSession),
     agent_slot: gtk::Box,
+    links: Vec<OutsideLink>,
+    link_slot: gtk::Box,
 }
 
 /// The Agent row, or nothing when no agent ever held the item.
@@ -89,6 +91,48 @@ fn dropdown(options: &[&str], selected: usize, f: impl Fn(usize) + 'static) -> g
     menu
 }
 
+fn web_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    gtk::glib::Uri::parse(url, gtk::glib::UriFlags::NONE).is_ok_and(|uri| {
+        matches!(uri.scheme().as_str(), "http" | "https") && uri.host().is_some_and(|host| !host.is_empty())
+    })
+}
+
+#[test]
+fn only_web_connections_can_open() {
+    assert!(web_url("https://example.org/task/3"));
+    assert!(web_url("http://localhost:8080/"));
+    for url in ["", "https://", "file:///etc/passwd", "javascript:alert(1)", "https://a b"] {
+        assert!(!web_url(url));
+    }
+}
+
+fn fill_links(slot: &gtk::Box, links: &[OutsideLink]) {
+    ui::clear(slot);
+    slot.set_visible(!links.is_empty());
+    for link in links {
+        let row = ui::hbox(4);
+        let label = ui::lbl(&format!("{} · {}", link.connector, link.outside_id), "small strong");
+        label.set_hexpand(true);
+        label.set_tooltip_text(Some(&link.outside_id));
+        row.append(&label);
+        let clipboard = slot.clipboard();
+        let id = link.outside_id.clone();
+        row.append(&ui::text_button("Copy ID", "bare", move || clipboard.set_text(&id)));
+        if web_url(&link.url) {
+            let clipboard = slot.clipboard();
+            let url = link.url.clone();
+            row.append(&ui::text_button("Copy URL", "bare", move || clipboard.set_text(&url)));
+            let open = gtk::LinkButton::with_label(&link.url, "Open");
+            open.set_tooltip_text(Some(&link.url));
+            row.append(&open);
+        }
+        slot.append(&row);
+    }
+}
+
 pub fn build(app: &A) {
     let (what, title, notes, agent) = {
         let s = app.st.borrow();
@@ -120,6 +164,7 @@ pub fn build(app: &A) {
         (what, title, notes, agent)
     };
 
+    let links = app.store.outside_links(Some(what.task.id.clone()), None).unwrap_or_default();
     // The same item with nothing else changed: keep the widgets, so typing and focus survive, and
     // only take in a title or notes that changed elsewhere (an agent) while the field is idle.
     // `Some(slot)` when the same item stays and only who holds it changed; `Some(None)` when nothing did.
@@ -136,6 +181,13 @@ pub fn build(app: &A) {
         _ => None,
     };
     if let Some(changed) = same {
+        // A connector refresh must not replace an editor with unsaved notes.
+        if let Some(shown) = app.panel_key.borrow_mut().as_mut()
+            && shown.links != links
+        {
+            fill_links(&shown.link_slot, &links);
+            shown.links = links;
+        }
         if let Some(slot) = changed {
             if let Some(shown) = app.panel_key.borrow_mut().as_mut() {
                 shown.agent = agent.clone();
@@ -159,6 +211,7 @@ pub fn build(app: &A) {
 
     let body = ui::vbox(10);
     let agent_slot = ui::vbox(0);
+    let link_slot = ui::vbox(4);
     body.set_size_request(360, -1);
     body.set_margin_top(12);
     body.set_margin_bottom(12);
@@ -385,6 +438,8 @@ pub fn build(app: &A) {
         ));
         fill_agent(app, &agent_slot, &task);
         body.append(&agent_slot);
+        fill_links(&link_slot, &links);
+        body.append(&link_slot);
 
         let notes_title = ui::lbl("Notes", "strong small");
         notes_title.set_margin_top(8);
@@ -409,5 +464,13 @@ pub fn build(app: &A) {
     }
 
     app.panel.append(&body);
-    app.panel_key.replace(Some(Key { what, title: title_field, notes: notes_view, agent, agent_slot }));
+    app.panel_key.replace(Some(Key {
+        what,
+        title: title_field,
+        notes: notes_view,
+        agent,
+        agent_slot,
+        links,
+        link_slot,
+    }));
 }
