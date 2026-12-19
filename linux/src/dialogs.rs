@@ -398,6 +398,87 @@ pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
     items
 }
 
+fn connectors(app: &A, parent: &gtk::Window) {
+    use openboard_core::connector::app::ConnectorHub;
+
+    let (window, body) = modal(app, "Connectors", 460);
+    window.set_transient_for(Some(parent));
+    let hub = ConnectorHub::new(app.store.clone(), app.store_path.clone());
+    let rows = ui::vbox(12);
+    match hub.list() {
+        Err(error) => rows.append(&ui::wrapped(&error.to_string(), "dim", 48)),
+        Ok(list) if list.is_empty() => rows.append(&ui::wrapped(
+            "No connectors installed. Add one with openboard connector add FOLDER.",
+            "dim",
+            48,
+        )),
+        Ok(list) => {
+            for item in list {
+                let row = ui::hbox(8);
+                let details = ui::vbox(3);
+                details.set_hexpand(true);
+                let state = if item.enabled { "Enabled" } else { "Disabled" };
+                details.append(&ui::lbl(&format!("{} · {state}", item.name), "strong"));
+                let message =
+                    if item.missing.is_empty() { item.attention } else { format!("Needs {}", item.missing.join(", ")) };
+                let status = ui::wrapped(&message, "dim small", 32);
+                status.set_visible(!message.is_empty());
+                details.append(&status);
+                row.append(&details);
+                let run = gtk::Button::with_label("Run now");
+                run.set_sensitive(item.enabled && item.missing.is_empty() && item.mode != "always");
+                run.set_valign(gtk::Align::Center);
+                let store = app.store_path.clone();
+                run.connect_clicked(move |button| {
+                    status.set_visible(true);
+                    let Ok(exe) = std::env::current_exe() else {
+                        status.set_text("Cannot locate OpenBoard.");
+                        return;
+                    };
+                    // Use the same CLI and store as the desktop app, without starting a scheduler.
+                    let process = gio::Subprocess::newv(
+                        &[
+                            exe.as_os_str(),
+                            "--store".as_ref(),
+                            store.as_ref(),
+                            "connector".as_ref(),
+                            "run".as_ref(),
+                            item.id.as_ref(),
+                        ],
+                        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+                    );
+                    let process = match process {
+                        Ok(process) => process,
+                        Err(error) => {
+                            status.set_text(&error.to_string());
+                            return;
+                        }
+                    };
+                    status.set_text("Running…");
+                    button.set_sensitive(false);
+                    let (status, button) = (status.clone(), button.clone());
+                    glib::spawn_future_local(async move {
+                        let ok = process.wait_check_future().await.is_ok();
+                        status.set_text(if ok { "Completed" } else { "Run failed. Check the connector log." });
+                        button.set_sensitive(true);
+                    });
+                });
+                row.append(&run);
+                rows.append(&row);
+            }
+        }
+    }
+    body.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&rows)
+            .propagate_natural_height(true)
+            .max_content_height(360)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build(),
+    );
+    window.present();
+}
+
 pub fn settings(app: &A) {
     let (window, body) = modal(app, "Settings", 440);
     let (appearance, accent) = {
@@ -464,6 +545,15 @@ pub fn settings(app: &A) {
     let a = app.clone();
     data.append(&ui::text_button("Import…", "pill", move || import(&a)));
     body.append(&field("Data", &data));
+    let (a, parent) = (app.clone(), window.downgrade());
+    body.append(&field(
+        "Connectors",
+        &ui::text_button("Manage…", "pill", move || {
+            if let Some(parent) = parent.upgrade() {
+                connectors(&a, &parent);
+            }
+        }),
+    ));
     let path = ui::wrapped(&app.store_path, "dim small", 48);
     path.set_selectable(true);
     body.append(&path);
