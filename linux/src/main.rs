@@ -261,8 +261,10 @@ impl App {
     pub fn save_settings(&self) {
         let s = self.st.borrow();
         let show: String = s.show.iter().map(|on| if *on { '1' } else { '0' }).collect();
+        let (width, height) = self.win.default_size();
+        let maximized = self.win.is_maximized();
         let text = format!(
-            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\n",
+            "size={width}x{height}\nmaximized={maximized}\nproject={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\n",
             s.pid, s.list, s.appearance, s.accent, s.sidebar, s.backlog_column, s.dense, s.solid, s.done_days, s.icon
         );
         let path = settings_path();
@@ -424,7 +426,21 @@ impl App {
     }
 }
 
-fn load_settings(state: &mut State) {
+fn window_size(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.split_once('x')?;
+    let size = (width.parse().ok()?, height.parse().ok()?);
+    matches!(size, (1..=32768, 1..=32768)).then_some(size)
+}
+
+#[test]
+fn window_size_rejects_broken_settings() {
+    assert_eq!(window_size("1152x720"), Some((1152, 720)));
+    for value in ["", "0x800", "800x-1", "40000x500", "800x"] {
+        assert_eq!(window_size(value), None);
+    }
+}
+
+fn load_settings(state: &mut State, win: &gtk::ApplicationWindow) {
     state.sidebar = true;
     state.accent = "blue".into();
     state.show = [true; 5];
@@ -434,6 +450,12 @@ fn load_settings(state: &mut State) {
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
+            "size" => {
+                if let Some((width, height)) = window_size(value) {
+                    win.set_default_size(width, height);
+                }
+            }
+            "maximized" if value == "true" => win.maximize(),
             "project" => state.pid = value.into(),
             "list" => state.list = value == "true",
             "appearance" => state.appearance = value.parse().unwrap_or(0),
@@ -503,7 +525,7 @@ fn build(application: &gtk::Application) {
         .map(|_| gio::Settings::new("org.gnome.desktop.interface"));
 
     let mut state = State::default();
-    load_settings(&mut state);
+    load_settings(&mut state, &win);
     assets::ensure_icon(&state.icon);
     let app = Rc::new(App {
         store,
@@ -618,6 +640,13 @@ fn build(application: &gtk::Application) {
     });
 
     app.rebuild();
+    let weak = Rc::downgrade(&app);
+    win.connect_close_request(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.save_settings();
+        }
+        glib::Propagation::Proceed
+    });
     win.present();
 }
 
