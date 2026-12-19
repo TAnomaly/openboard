@@ -8,6 +8,12 @@
 # site's download links point at through releases/latest, so they never change.
 # The Linux app goes beside it the same way: OpenBoard-0.2.0-linux-x86_64.tar.gz and
 # OpenBoard-linux-x86_64.tar.gz. Unpack it and run ./install.sh; the font and icons are inside.
+# The Windows zips (x64 and arm64) attach the same way after the DMG job creates the release.
+#
+# The Mac app is signed with the project's own certificate ("OpenBoard Release Signing", self-signed,
+# from the MACOS_CERT_P12 and MACOS_CERT_PASSWORD secrets), so every release has the same signature
+# and the Keychain's "Always Allow" for connector secrets carries over from update to update. It is
+# not a Developer ID: macOS still asks to Open Anyway the first time.
 name: Release
 
 on:
@@ -38,12 +44,35 @@ jobs:
       - name: Test the core
         working-directory: core
         run: cargo test --locked
+      - name: Load the signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "${MACOS_CERT_P12:-}" ]] || { echo "::error::The MACOS_CERT_P12 secret is missing."; exit 1; }
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass=$(openssl rand -hex 16)
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          security import "$RUNNER_TEMP/signing.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id=$(security find-certificate -c "OpenBoard Release Signing" -Z "$kc" | awk '/SHA-1/ {print $3}')
+          [[ -n $id ]] || { echo "::error::No OpenBoard Release Signing certificate in MACOS_CERT_P12."; exit 1; }
+          echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "::notice title=Signing::OpenBoard Release Signing ($id)"
       - name: Build the app and the DMG
         run: |
           [[ "$GITHUB_REF_TYPE" == tag ]] || { echo "Run this on a tag (Use workflow from › Tags), like v0.1.0."; exit 1; }
           version="${GITHUB_REF_NAME#v}"
-          VERSION="$version" ./build.sh --dmg
+          VERSION="$version" mac/build.sh --dmg
           cp "dist/OpenBoard-$version.dmg" dist/OpenBoard.dmg
+          codesign -d -r- "$HOME/Applications/OpenBoard.app" 2>&1 | grep -q 'certificate leaf' \
+            || { echo "::error::The app is not signed with the release certificate."; exit 1; }
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,6 +137,73 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag 2>/dev/null || true; gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+
+  windows:
+    needs: dmg
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Rust tests
+        working-directory: core
+        run: cargo test --locked
+      - name: Build the core (x64)
+        working-directory: core
+        run: cargo build --release --locked --lib --bin openboard
+      - name: Build the core (ARM64)
+        working-directory: core
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --release --locked --lib --bin openboard --target aarch64-pc-windows-msvc
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      # dotnet runs from windows/, where global.json pins the SDK.
+      - name: Test the C# core against the Rust DLL
+        working-directory: windows
+        run: dotnet test tests/OpenBoard.Core.Tests -c Release --logger "console;verbosity=normal"
+      - name: Publish the app (x64 and ARM64)
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $root = (Resolve-Path ..).Path
+          dotnet publish src/OpenBoard.App -c Release -r win-x64 -p:Platform=x64 `
+            -p:Version=$version -p:CoreLibraryDir="$root/core/target/release/" -o "$root/dist/OpenBoard-windows-x64"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet publish src/OpenBoard.App -c Release -r win-arm64 -p:Platform=ARM64 `
+            -p:Version=$version -p:CoreLibraryDir="$root/core/target/aarch64-pc-windows-msvc/release/" -o "$root/dist/OpenBoard-windows-arm64"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Check the published files
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64', 'arm64') {
+            foreach ($file in 'OpenBoard.exe', 'bin/openboard.exe', 'openboard_core.dll', 'Microsoft.UI.Xaml.dll', 'resources.pri') {
+              $path = "dist/OpenBoard-windows-$arch/$file"
+              if (-not (Test-Path $path)) { Write-Host "missing $path"; exit 1 }
+            }
+          }
+          $guide = & dist/OpenBoard-windows-x64/bin/openboard.exe help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $guide -notmatch 'Working with OpenBoard tasks') { Write-Host $guide; exit 1 }
+      - name: Pack
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Compress-Archive -Path dist/OpenBoard-windows-x64/* -DestinationPath "artifacts/OpenBoard-$version-windows-x64.zip"
+          Copy-Item "artifacts/OpenBoard-$version-windows-x64.zip" artifacts/OpenBoard-windows-x64.zip
+          Compress-Archive -Path dist/OpenBoard-windows-arm64/* -DestinationPath "artifacts/OpenBoard-$version-windows-arm64.zip"
+          Copy-Item "artifacts/OpenBoard-$version-windows-arm64.zip" artifacts/OpenBoard-windows-arm64.zip
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: gh release upload "$env:GITHUB_REF_NAME" artifacts/*.zip --clobber
 
   site:
     needs: dmg

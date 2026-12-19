@@ -2,6 +2,7 @@
 name = "openboard-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 publish = false
 license = "MIT"
 
@@ -35,7 +36,23 @@ openproject = ["dep:ureq"]
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
 
+# Connector secrets: the system's password store on each platform (connector/secrets.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+# Secret Service over D-Bus; libdbus is built in, so no system headers are needed.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
 [profile.release]
 codegen-units = 1
 opt-level = "s"
 lto = true
+
+# Proc-macro dylibs are built during a release build and loaded by rustc. Stripped, they have a
+# mis-aligned LINKEDIT that macOS 27 refuses to load, so only the final binary is stripped.
+[profile.release.build-override]
+strip = false

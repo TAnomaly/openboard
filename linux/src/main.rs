@@ -19,7 +19,7 @@ mod ui;
 mod update;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,7 +28,8 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use openboard_core::{
-    CoreError, Lane, Module, Pin, PinKind, Priority, Project, ProjectStore, TaskItem, TaskKind, TaskLabel, TaskStatus,
+    CoreError, Lane, Module, Pin, PinKind, Priority, Project, ProjectStore, SwimlaneMove, TaskItem, TaskKind,
+    TaskLabel, TaskStatus,
 };
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -85,8 +86,10 @@ pub struct State {
     pub filter: Filter,
     pub lanes: Vec<Lane>,
     pub tasks: Vec<TaskItem>,
+    pub blocked: HashSet<String>,
     pub labels: Vec<TaskLabel>,
     pub modules: Vec<Module>,
+    pub archived_modules: Vec<Module>,
     pub pins: Vec<Pin>,
     pub selected: Option<String>,
     pub history_tab: bool,
@@ -97,6 +100,8 @@ pub struct State {
     /// What cards show: id, priority, due date, labels, module.
     pub show: [bool; 5],
     pub backlog_column: bool,
+    pub swimlanes: usize,
+    pub collapsed_rows: Vec<(String, SwimlaneMove)>,
     pub dense: bool,
     /// Solid cards instead of the default glass ones, which let the theme show through, as on the Mac.
     pub solid: bool,
@@ -151,6 +156,16 @@ pub type A = Rc<App>;
 
 fn settings_path() -> PathBuf {
     glib::user_config_dir().join("OpenBoard/settings")
+}
+
+impl State {
+    fn assignable_modules(&self, current: Option<&str>) -> Vec<Module> {
+        self.modules
+            .iter()
+            .chain(self.archived_modules.iter().filter(|m| Some(m.id.as_str()) == current))
+            .cloned()
+            .collect()
+    }
 }
 
 impl App {
@@ -244,8 +259,14 @@ impl App {
         let pid = s.pid.clone();
         s.lanes = self.store.lanes(pid.clone()).unwrap_or_default();
         s.tasks = self.store.tasks(pid.clone()).unwrap_or_default();
+        // Home also displays tasks from other projects.
+        s.blocked = self.store.blocked_task_ids(None).unwrap_or_default().into_iter().collect();
         s.labels = self.store.labels(pid.clone()).unwrap_or_default();
-        s.modules = self.store.modules(pid.clone()).unwrap_or_default();
+        (s.modules, s.archived_modules) =
+            self.store.modules(pid.clone()).unwrap_or_default().into_iter().partition(|m| !m.archived);
+        if s.filter.module.as_ref().is_some_and(|id| !s.modules.iter().any(|m| &m.id == id)) {
+            s.filter.module = None;
+        }
         s.pins = self.store.pins(pid).unwrap_or_default();
         s.version = self.store.data_version().unwrap_or(0);
         if let Some(id) = &s.selected
@@ -278,8 +299,11 @@ impl App {
     pub fn save_settings(&self) {
         let s = self.st.borrow();
         let show: String = s.show.iter().map(|on| if *on { '1' } else { '0' }).collect();
+        let (width, height) = self.win.default_size();
+        let maximized = self.win.is_maximized();
+        let swimlanes = s.swimlanes;
         let text = format!(
-            "project={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\nnotified={}\n",
+            "size={width}x{height}\nmaximized={maximized}\nswimlanes={swimlanes}\nproject={}\nlist={}\nappearance={}\naccent={}\nsidebar={}\nshow={show}\nbacklog={}\ndense={}\nsolid={}\ndone={}\nicon={}\nnotified={}\n",
             s.pid,
             s.list,
             s.appearance,
@@ -422,8 +446,12 @@ impl App {
         }
     }
 
+    fn data_folder(&self) -> &Path {
+        Path::new(&self.store_path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    }
+
     fn backups(&self) -> PathBuf {
-        Path::new(&self.store_path).parent().unwrap_or(Path::new(".")).join("Backups")
+        self.data_folder().join("Backups")
     }
 
     /// Writes a JSON export to `Backups/OpenBoard <today> <tag>.json`; false when it couldn't.
@@ -456,7 +484,21 @@ impl App {
     }
 }
 
-fn load_settings(state: &mut State) {
+fn window_size(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.split_once('x')?;
+    let size = (width.parse().ok()?, height.parse().ok()?);
+    matches!(size, (1..=32768, 1..=32768)).then_some(size)
+}
+
+#[test]
+fn window_size_rejects_broken_settings() {
+    assert_eq!(window_size("1152x720"), Some((1152, 720)));
+    for value in ["", "0x800", "800x-1", "40000x500", "800x"] {
+        assert_eq!(window_size(value), None);
+    }
+}
+
+fn load_settings(state: &mut State, win: &gtk::ApplicationWindow) {
     state.sidebar = true;
     state.accent = "blue".into();
     state.show = [true; 5];
@@ -466,12 +508,19 @@ fn load_settings(state: &mut State) {
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
+            "size" => {
+                if let Some((width, height)) = window_size(value) {
+                    win.set_default_size(width, height);
+                }
+            }
+            "maximized" if value == "true" => win.maximize(),
             "project" => state.pid = value.into(),
             "list" => state.list = value == "true",
             "appearance" => state.appearance = value.parse().unwrap_or(0),
             "accent" => state.accent = value.into(),
             "sidebar" => state.sidebar = value != "false",
             "show" => value.chars().zip(state.show.iter_mut()).for_each(|(c, on)| *on = c != '0'),
+            "swimlanes" => state.swimlanes = value.parse().ok().filter(|n| *n < 4).unwrap_or_default(),
             "backlog" => state.backlog_column = value != "false",
             "dense" => state.dense = value == "true",
             "solid" => state.solid = value == "true",
@@ -483,6 +532,61 @@ fn load_settings(state: &mut State) {
     }
 }
 
+/// A desktop launch usually has no visible stderr. Keep the original store selected.
+fn startup_error(application: &gtk::Application, path: &str, error: &str) {
+    let window =
+        gtk::ApplicationWindow::builder().application(application).title("OpenBoard").default_width(480).build();
+    let body = ui::vbox(14);
+    body.set_margin_top(24);
+    body.set_margin_bottom(24);
+    body.set_margin_start(24);
+    body.set_margin_end(24);
+    let title = gtk::Label::builder().label("Can’t open your data").xalign(0.0).build();
+    title.add_css_class("title-2");
+    body.append(&title);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(240)
+        .child(
+            &gtk::Label::builder()
+                .label(format!("{path}\n\n{error}"))
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .build(),
+        )
+        .build();
+    body.append(&scroll);
+    let actions = ui::hbox(8);
+    actions.set_halign(gtk::Align::End);
+    let quit = gtk::Button::with_label("Quit");
+    let weak = window.downgrade();
+    quit.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+    actions.append(&quit);
+    let retry = gtk::Button::with_label("Retry");
+    retry.add_css_class("suggested-action");
+    let weak = window.downgrade();
+    retry.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade()
+            && let Some(app) = window.application()
+        {
+            build(&app);
+            window.close();
+        }
+    });
+    actions.append(&retry);
+    body.append(&actions);
+    window.set_child(Some(&body));
+    retry.grab_focus();
+    window.present();
+}
+
 fn build(application: &gtk::Application) {
     let store_path = std::env::var("OPENBOARD_STORE")
         .ok()
@@ -492,7 +596,7 @@ fn build(application: &gtk::Application) {
         Ok(store) => store,
         Err(error) => {
             eprintln!("openboard: {store_path}: {error}");
-            application.quit();
+            startup_error(application, &store_path, &error.to_string());
             return;
         }
     };
@@ -536,7 +640,7 @@ fn build(application: &gtk::Application) {
         .map(|_| gio::Settings::new("org.gnome.desktop.interface"));
 
     let mut state = State::default();
-    load_settings(&mut state);
+    load_settings(&mut state, &win);
     assets::ensure_icon(&state.icon);
     let background_sync = sync::start(store_path.clone());
     let app = Rc::new(App {
@@ -617,6 +721,29 @@ fn build(application: &gtk::Application) {
         let name = key.to_lower().name().map(|n| n.to_string()).unwrap_or_default();
         match (name.as_str(), ctrl, shift, alt) {
             ("k", true, false, false) => dialogs::palette(&a),
+            (digit @ ("1" | "2" | "3" | "4"), true, false, false) if a.project().is_some() => {
+                a.go(match digit {
+                    "1" => View::Overview,
+                    "2" => View::Items,
+                    "3" => View::Modules,
+                    _ => View::Labels,
+                });
+            }
+            ("o", true, false, false) | ("Delete", false, false, false) => {
+                if name == "Delete"
+                    && GtkWindowExt::focus(&a.win).is_some_and(|w| w.is::<gtk::Editable>() || w.is::<gtk::TextView>())
+                {
+                    return glib::Propagation::Proceed;
+                }
+                let selected = a.st.borrow().selected.clone();
+                let Some(task) = selected.and_then(|id| a.task(&id)) else { return glib::Propagation::Proceed };
+                if name == "Delete" {
+                    pages::confirm_delete(&a, &task.id, &task.title);
+                } else {
+                    dialogs::edit_task(&a, &task.id);
+                }
+            }
+            ("l", true, false, false) => dialogs::links::show(&a),
             ("n", true, true, false) => dialogs::edit_project(&a, None),
             ("n", true, false, false) => dialogs::new_task(&a, None),
             ("0", true, false, false) => a.go(View::Home),
@@ -692,6 +819,13 @@ fn build(application: &gtk::Application) {
     });
 
     app.rebuild();
+    let weak = Rc::downgrade(&app);
+    win.connect_close_request(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.save_settings();
+        }
+        glib::Propagation::Proceed
+    });
     win.present();
 }
 

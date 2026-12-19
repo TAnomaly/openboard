@@ -3,6 +3,15 @@
 Thanks for helping. OpenBoard is kept small on purpose: one person's projects, on their Mac, with
 no accounts or servers. Changes that keep it lean are the easiest to take.
 
+## Finding something to work on
+
+[`FEATURE_PARITY.md`](FEATURE_PARITY.md) is a good place to start. It lists every feature of the
+macOS, Windows, and Linux apps side by side: ✅ done, ◐ partly done (what's missing is in the
+cell), ❌ not there yet. Each ◐ or ❌ is work someone can pick up, often by following how another
+app already does it. The "Headline gaps" under the summary are the biggest ones, and Appendix A
+lists what the core can already do that no app shows yet. Open an issue saying which row you're
+taking, so two people don't build the same thing.
+
 ## Before you start
 
 - **Bugs:** open an issue with what you did, what you expected, and what happened. A screenshot
@@ -12,13 +21,15 @@ no accounts or servers. Changes that keep it lean are the easiest to take.
 
 ## Making a change
 
-1. Build it: `./build.sh --open` (see [Build from source](README.md#build-from-source)).
+1. Build it: `mac/build.sh --open` (see [Build from source](README.md#build-from-source)).
 2. Rules and data changes go in the Rust core (`core/`), each with a test: `cd core && cargo test`.
 3. A new stored field needs a migration appended to `MIGRATIONS` in `core/src/db.rs`, so existing
    data keeps loading.
-4. UI changes: run `tools/snap.sh` and look at the light and dark screenshots in
+4. UI changes: run `mac/tools/snap.sh` and look at the light and dark screenshots in
    `/tmp/OpenBoard-shots/`.
-5. Every new action gets a menu item and a keyboard shortcut (`Sources/OpenBoard/AppCommands.swift`).
+5. Every new action gets a menu item and a keyboard shortcut (`mac/Sources/OpenBoard/AppCommands.swift`).
+
+The Mac app lives in `mac/` (`Package.swift`, `Sources/`, `Tests/`, `tools/`, `build.sh`). If you have an open pull request from before the move, rebase it; Git follows the renames.
 
 The second half of `AGENTS.md` (Working on OpenBoard's code) is the map of the code and its rules;
 it's written for AI agents, and it's just as useful for people.
@@ -27,9 +38,51 @@ Tests and snapshots use a store in `/tmp`; they never touch your real data.
 
 ## Pull requests
 
-- One change per pull request, with a sentence on why.
-- `cargo test` passes and `./build.sh` builds without warnings.
-- The release notes are written from pull request titles, so make yours read well as a line in a
-  changelog: "Add due-date reminders", not "fix stuff".
+Small pull requests get reviewed quickly; large ones wait. Each one should be something a reviewer
+can read in one sitting.
+
+### One thing per pull request
+
+- A pull request does one thing: one fix, one feature, or one refactor. If you notice something else
+  along the way, open a separate pull request (or an issue) for it.
+- Keep it to one platform where you can. A change to the core and the apps that use it may go
+  together, but a Mac fix and a Windows fix are two pull requests.
+- Branch from `main`, not from another unmerged branch. Don't stack pull requests on top of each
+  other: if one depends on another, wait until the first is merged, then rebase on `main`.
+- Don't mix in unrelated formatting, renames, or moved files; they hide the real change.
+- Write a sentence or two on what changed and why.
+
+### Title prefix
+
+Start the title with the part of OpenBoard it changes, then a colon:
+
+| Prefix     | For                                                                 |
+|------------|---------------------------------------------------------------------|
+| `Core:`    | the Rust core in `core/`: rules, storage, migrations, export/import |
+| `Mac:`     | the macOS app in `mac/`                                             |
+| `Windows:` | the Windows app in `windows/`                                       |
+| `Linux:`   | the Linux app in `linux/`                                           |
+| `Agents:`  | the `openboard` command and MCP server, and `AGENTS.md`             |
+| `Site:`    | the website in `site/`                                              |
+| `Docs:`    | the README, this guide, and other documentation                     |
+| `Build:`   | `build.sh`, the scripts in `mac/tools/`, CI workflows, and packaging |
+
+The release notes are made from these titles, so write them so they read well as a changelog line:
+"Mac: Add due-date reminders", not "fix stuff". If a pull request seems to need two prefixes, it
+probably should be two pull requests.
+
+### Screenshots and recordings
+
+If a pull request changes anything you can see, attach screenshots of before and after, in light
+and dark mode. If it changes movement or interaction (dragging, animations, transitions, hover
+states), also attach a screen recording if you can. Pull requests with visual changes and nothing
+to look at will wait until they have one.
+
+### Before you open it
+
+- `cargo test` passes and `mac/build.sh` builds without warnings (and, for the Windows or Linux
+  app, its own tests and build pass).
+- If you added or finished a feature in one of the apps, its row in `FEATURE_PARITY.md` says so.
+- The branch is up to date with `main`.
 
 By contributing you agree that your work is released under the [MIT license](LICENSE).

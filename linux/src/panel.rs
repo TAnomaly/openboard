@@ -2,7 +2,9 @@
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use openboard_core::{Lane, Module, TaskItem, TaskLabel, TimeEntry, format_minutes, parse_minutes};
+use openboard_core::{
+    AgentSession, Lane, Module, OutsideLink, TaskItem, TaskLabel, TimeEntry, format_minutes, parse_minutes,
+};
 
 use crate::A;
 use crate::ui::{self, Glyph, Rgb};
@@ -27,6 +29,26 @@ pub struct Key {
     what: What,
     title: gtk::Entry,
     notes: gtk::TextView,
+    /// Who holds the item, redrawn in place: a claim mustn't rebuild the panel under unsaved notes.
+    agent: (String, AgentSession),
+    agent_slot: gtk::Box,
+    links: Vec<OutsideLink>,
+    link_slot: gtk::Box,
+}
+
+/// The Agent row, or nothing when no agent ever held the item.
+fn fill_agent(app: &A, slot: &gtk::Box, task: &TaskItem) {
+    ui::clear(slot);
+    slot.set_visible(!task.agent.is_empty());
+    if task.agent.is_empty() {
+        return;
+    }
+    let icon = match task.agent_session {
+        AgentSession::Blocked => "alert",
+        session if session.holds() => "spark",
+        _ => "clock",
+    };
+    slot.append(&prop(icon, "Agent", &agent_value(app, task)));
 }
 
 fn notes_text(view: &gtk::TextView) -> String {
@@ -47,6 +69,26 @@ fn prop(icon: &'static str, title: &str, value: &impl IsA<gtk::Widget>) -> gtk::
     row
 }
 
+/// Who holds the item, and a button that hands it back. Agents claim; people only release.
+fn agent_value(app: &A, task: &TaskItem) -> gtk::Box {
+    let row = ui::hbox(8);
+    let state = match task.agent_session {
+        AgentSession::Working => " · Working",
+        AgentSession::Blocked => " · Blocked",
+        AgentSession::Idle => " · Idle",
+        AgentSession::None => "",
+    };
+    row.append(&ui::lbl(&format!("{}{state}", task.agent), "dim"));
+    if task.agent_session.holds() {
+        let (a, id, agent) = (app.clone(), task.id.clone(), task.agent.clone());
+        let tip = format!("Hand it back from {} so another agent can claim it", task.agent);
+        row.append(&ui::button(&gtk::Label::new(Some("Release")), "pill", &tip, move || {
+            a.act(a.store.release_task(id.clone(), Some(agent.clone()), None));
+        }));
+    }
+    row
+}
+
 fn dropdown(options: &[&str], selected: usize, f: impl Fn(usize) + 'static) -> gtk::DropDown {
     let menu = gtk::DropDown::from_strings(options);
     menu.set_selected(selected as u32);
@@ -56,8 +98,71 @@ fn dropdown(options: &[&str], selected: usize, f: impl Fn(usize) + 'static) -> g
     menu
 }
 
+fn web_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    gtk::glib::Uri::parse(url, gtk::glib::UriFlags::NONE).is_ok_and(|uri| {
+        matches!(uri.scheme().as_str(), "http" | "https") && uri.host().is_some_and(|host| !host.is_empty())
+    })
+}
+
+#[test]
+fn only_web_connections_can_open() {
+    assert!(web_url("https://example.org/task/3"));
+    assert!(web_url("http://localhost:8080/"));
+    for url in ["", "https://", "file:///etc/passwd", "javascript:alert(1)", "https://a b"] {
+        assert!(!web_url(url));
+    }
+}
+
+fn fill_links(slot: &gtk::Box, links: &[OutsideLink]) {
+    ui::clear(slot);
+    slot.set_visible(!links.is_empty());
+    for link in links {
+        let row = ui::hbox(4);
+        let label = ui::lbl(&format!("{} · {}", link.connector, link.outside_id), "small strong");
+        label.set_hexpand(true);
+        label.set_tooltip_text(Some(&link.outside_id));
+        row.append(&label);
+        let clipboard = slot.clipboard();
+        let id = link.outside_id.clone();
+        row.append(&ui::text_button("Copy ID", "bare", move || clipboard.set_text(&id)));
+        if web_url(&link.url) {
+            let clipboard = slot.clipboard();
+            let url = link.url.clone();
+            row.append(&ui::text_button("Copy URL", "bare", move || clipboard.set_text(&url)));
+            let open = gtk::LinkButton::with_label(&link.url, "Open");
+            open.set_tooltip_text(Some(&link.url));
+            row.append(&open);
+        }
+        slot.append(&row);
+    }
+}
+
+fn history_source(actor: &str, outcome: &str) -> String {
+    let result = match outcome {
+        "applied" => "synced",
+        "older" => "not applied (a newer edit won)",
+        "refused" => "refused",
+        "renumbered" => "renumbered",
+        _ => "",
+    };
+    [actor.trim(), result].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+#[test]
+fn history_omits_unknown_actors_and_explains_remote_changes() {
+    assert_eq!(history_source(" ", ""), "");
+    assert_eq!(history_source("cli", ""), "cli");
+    assert_eq!(history_source("", "refused"), "refused");
+    assert_eq!(history_source("agent", "older"), "agent · not applied (a newer edit won)");
+    assert_eq!(history_source("MCP", "applied"), "MCP · synced");
+    assert_eq!(history_source("", "renumbered"), "renumbered");
+}
+
 pub fn build(app: &A) {
-    let (what, title, notes) = {
+    let (what, title, notes, agent) = {
         let s = app.st.borrow();
         let task = s.selected.as_ref().and_then(|id| s.tasks.iter().find(|t| &t.id == id));
         let Some(task) = task else {
@@ -69,11 +174,18 @@ pub fn build(app: &A) {
             return;
         };
         let (title, notes) = (task.title.clone(), task.notes.clone());
+        let agent = (task.agent.clone(), task.agent_session);
         let what = What {
-            task: TaskItem { title: String::new(), notes: String::new(), ..task.clone() },
+            task: TaskItem {
+                title: String::new(),
+                notes: String::new(),
+                agent: String::new(),
+                agent_session: AgentSession::None,
+                ..task.clone()
+            },
             lanes: s.lanes.clone(),
             labels: s.labels.clone(),
-            modules: s.modules.clone(),
+            modules: s.assignable_modules(task.module_id.as_deref()),
             key: s.projects.iter().find(|p| p.id == s.pid).map(|p| p.key.clone()).unwrap_or_default(),
             history: s.history_tab,
             others: s
@@ -85,29 +197,57 @@ pub fn build(app: &A) {
             time: app.store.time_entries(task.id.clone()).unwrap_or_default(),
             remote: openboard_core::openproject::linked_tasks(&app.store).ok().and_then(|l| l.get(&task.id).copied()),
         };
-        (what, title, notes)
+        (what, title, notes, agent)
     };
 
+    let links = app.store.outside_links(Some(what.task.id.clone()), None).unwrap_or_default();
     // The same item with nothing else changed: keep the widgets, so typing and focus survive, and
     // only take in a title or notes that changed elsewhere (an agent) while the field is idle.
-    if let Some(shown) = app.panel_key.borrow().as_ref()
-        && shown.what == what
-    {
-        if !shown.title.has_focus() && shown.title.text() != title {
-            shown.title.set_text(&title);
+    // `Some(slot)` when the same item stays and only who holds it changed; `Some(None)` when nothing did.
+    let same = match app.panel_key.borrow().as_ref() {
+        Some(shown) if shown.what == what => {
+            if !shown.title.has_focus() && shown.title.text() != title {
+                shown.title.set_text(&title);
+            }
+            if !shown.notes.has_focus() && notes_text(&shown.notes) != notes {
+                shown.notes.buffer().set_text(&notes);
+            }
+            Some((shown.agent != agent).then(|| shown.agent_slot.clone()))
         }
-        if !shown.notes.has_focus() && notes_text(&shown.notes) != notes {
-            shown.notes.buffer().set_text(&notes);
+        _ => None,
+    };
+    if let Some(changed) = same {
+        // A connector refresh must not replace an editor with unsaved notes.
+        if let Some(shown) = app.panel_key.borrow_mut().as_mut()
+            && shown.links != links
+        {
+            fill_links(&shown.link_slot, &links);
+            shown.links = links;
+        }
+        if let Some(slot) = changed {
+            if let Some(shown) = app.panel_key.borrow_mut().as_mut() {
+                shown.agent = agent.clone();
+            }
+            let task = TaskItem { agent: agent.0.clone(), agent_session: agent.1, ..what.task.clone() };
+            fill_agent(app, &slot, &task);
         }
         return;
     }
     app.panel_key.replace(None);
     ui::clear(&app.panel);
     app.panel.set_visible(true);
-    let task = TaskItem { title: title.clone(), notes: notes.clone(), ..what.task.clone() };
+    let task = TaskItem {
+        title: title.clone(),
+        notes: notes.clone(),
+        agent: agent.0.clone(),
+        agent_session: agent.1,
+        ..what.task.clone()
+    };
     let id = task.id.clone();
 
     let body = ui::vbox(10);
+    let agent_slot = ui::vbox(0);
+    let link_slot = ui::vbox(4);
     body.set_size_request(360, -1);
     body.set_margin_top(12);
     body.set_margin_bottom(12);
@@ -126,6 +266,12 @@ pub fn build(app: &A) {
         tabs.append(&tab);
     }
     let a = app.clone();
+    let link_app = app.clone();
+    tabs.append(&ui::button(&gtk::Label::new(Some("Links")), "pill", "Work item links (Ctrl L)", move || {
+        crate::dialogs::links::show(&link_app)
+    }));
+    let (editor, key) = (app.clone(), id.clone());
+    tabs.append(&ui::text_button("Edit", "pill", move || crate::dialogs::edit_task(&editor, &key)));
     tabs.append(&ui::button(&ui::icon("close"), "bare", "Close (Esc)", move || a.select(None)));
     body.append(&tabs);
 
@@ -135,7 +281,14 @@ pub fn build(app: &A) {
         crumb.append(&ui::lbl(&project.name, "small strong"));
     }
     crumb.append(&ui::glyph(Glyph::Icon("chevron"), 10));
-    crumb.append(&ui::lbl(&format!("{}-{}", what.key, task.number), "small strong"));
+    let number = crate::pages::task_id(&what.key, &task);
+    let clipboard = app.win.clipboard();
+    crumb.append(&ui::button(&ui::lbl(&number, "small strong"), "bare", "Copy task ID", move || {
+        clipboard.set_text(&number);
+    }));
+    crumb.append(&ui::spacer());
+    let (git_app, git_task) = (app.clone(), task.clone());
+    crumb.append(&ui::text_button("Git", "pill", move || crate::dialogs::commit::show(&git_app, &git_task)));
     if let Some(remote) = what.remote {
         let badge = ui::lbl(&format!("OpenProject #{remote}"), "dim small");
         badge.set_hexpand(true);
@@ -170,7 +323,7 @@ pub fn build(app: &A) {
 
     let notes_view = gtk::TextView::new();
     notes_view.buffer().set_text(&notes);
-    crate::markdown::attach(&notes_view);
+    let copy_code = crate::markdown::attach(&notes_view);
 
     if what.history {
         let list = ui::vbox(10);
@@ -185,7 +338,11 @@ pub fn build(app: &A) {
             if !text.is_empty() {
                 entry.append(&ui::wrapped(&text, "", 44));
             }
-            entry.append(&ui::lbl(&format!("{} · {}", ui::stamp(change.at), ui::actor_text(&change)), "dim small"));
+            let source = history_source(&change.actor, &change.outcome);
+            if !source.is_empty() {
+                entry.append(&ui::wrapped(&source, "dim small", 44));
+            }
+            entry.append(&ui::lbl(&ui::stamp(change.at), "dim small"));
             list.append(&entry);
         }
         let scroller =
@@ -266,8 +423,8 @@ pub fn build(app: &A) {
         let due = gtk::Entry::new();
         due.set_text(task.due_date.as_deref().unwrap_or(""));
         due.set_placeholder_text(Some("YYYY-MM-DD"));
-        due.set_max_width_chars(11);
-        due.set_width_chars(11);
+        due.set_max_width_chars(14);
+        due.set_width_chars(14);
         due.set_valign(gtk::Align::Center);
         let save_due = {
             let (a, tid) = (app.clone(), id.clone());
@@ -282,7 +439,40 @@ pub fn build(app: &A) {
         let field = due.clone();
         focus.connect_leave(move |_| save_due(&field));
         due.add_controller(focus);
-        body.append(&prop("calendar", "Due date", &due));
+        let date_row = ui::hbox(4);
+        date_row.append(&due);
+        let calendar = gtk::Calendar::new();
+        let picker = ui::vbox(6);
+        picker.append(&calendar);
+        let pop = gtk::Popover::new();
+        pop.set_child(Some(&picker));
+        let field = due.clone();
+        let grid = calendar.clone();
+        pop.connect_show(move |_| {
+            if let Some(day) = ui::parse_day(&field.text()).or_else(|| ui::parse_day(&ui::today())) {
+                grid.select_day(&day);
+            }
+        });
+        let actions = ui::hbox(6);
+        for label in ["Clear", "Today", "Apply"] {
+            let (a, tid, grid, popup) = (app.clone(), id.clone(), calendar.clone(), pop.downgrade());
+            actions.append(&ui::text_button(label, "pill", move || {
+                let date = match label {
+                    "Clear" => None,
+                    "Today" => Some(ui::today()),
+                    _ => Some(grid.date().format("%Y-%m-%d").unwrap().to_string()),
+                };
+                if let Some(pop) = popup.upgrade() {
+                    pop.popdown();
+                }
+                a.edit_task(&tid, |t| t.due_date = date);
+            }));
+        }
+        picker.append(&actions);
+        let button = gtk::MenuButton::builder().tooltip_text("Choose due date").popover(&pop).build();
+        button.set_child(Some(&ui::icon("calendar")));
+        date_row.append(&button);
+        body.append(&prop("calendar", "Due date", &date_row));
 
         let mut module_names = vec!["None"];
         module_names.extend(what.modules.iter().map(|m| m.name.as_str()));
@@ -297,6 +487,10 @@ pub fn build(app: &A) {
                 a.edit_task(&tid, |t| t.module_id = module);
             }),
         ));
+        fill_agent(app, &agent_slot, &task);
+        body.append(&agent_slot);
+        fill_links(&link_slot, &links);
+        body.append(&link_slot);
 
         parent_and_estimate(app, &what, &task, &body);
         sub_items(app, &what, &task, &body);
@@ -324,6 +518,7 @@ pub fn build(app: &A) {
                 });
             }));
         }
+        notes_title.append(&copy_code);
         body.append(&notes_title);
         notes_view.set_wrap_mode(gtk::WrapMode::WordChar);
         notes_view.add_css_class("ob-plain");
@@ -345,7 +540,15 @@ pub fn build(app: &A) {
     }
 
     app.panel.append(&body);
-    app.panel_key.replace(Some(Key { what, title: title_field, notes: notes_view }));
+    app.panel_key.replace(Some(Key {
+        what,
+        title: title_field,
+        notes: notes_view,
+        agent,
+        agent_slot,
+        links,
+        link_slot,
+    }));
 }
 
 /// An entry that saves on Return and on leaving it.

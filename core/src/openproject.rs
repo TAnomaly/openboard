@@ -527,7 +527,7 @@ pub fn unlink_project(store: &ProjectStore, project_id: &str) -> Result<(), Core
 fn moved_since(conn: &Connection, task_id: &str, since: i64) -> Result<bool, CoreError> {
     Ok(conn
         .query_row(
-            "SELECT 1 FROM task_change WHERE task_id = ?1 AND field = 'status' AND actor = '' AND at > ?2 LIMIT 1",
+            "SELECT 1 FROM task_change WHERE task_id = ?1 AND field = 'status' AND actor NOT IN ('OpenProject', 'OpenBoard → OpenProject') AND actor NOT LIKE 'OpenProject · %' AND at > ?2 LIMIT 1",
             params![task_id, since],
             |_| Ok(()),
         )
@@ -537,7 +537,7 @@ fn moved_since(conn: &Connection, task_id: &str, since: i64) -> Result<bool, Cor
 
 fn last_local_change(conn: &Connection, task_id: &str) -> Result<i64, CoreError> {
     Ok(conn
-        .query_row("SELECT max(at) FROM task_change WHERE task_id = ?1 AND actor = ''", [task_id], |row| {
+        .query_row("SELECT max(at) FROM task_change WHERE task_id = ?1 AND actor NOT IN ('OpenProject', 'OpenBoard → OpenProject') AND actor NOT LIKE 'OpenProject · %'", [task_id], |row| {
             row.get::<_, Option<i64>>(0)
         })
         .optional()?
@@ -554,8 +554,11 @@ fn record(conn: &Connection, task_id: &str, field: &str, old: &str, new: &str) -
             field: field.into(),
             old_value: old.into(),
             new_value: new.into(),
-            actor: String::new(),
+            actor: db::current_actor(),
+            outcome: String::new(),
+            seq: 0,
         },
+        true,
     )
 }
 
@@ -570,7 +573,10 @@ fn record_sent(conn: &Connection, task_id: &str, what: &str) -> Result<(), CoreE
             old_value: String::new(),
             new_value: what.into(),
             actor: "OpenBoard → OpenProject".into(),
+            outcome: String::new(),
+            seq: 0,
         },
+        true,
     )
 }
 
@@ -717,7 +723,7 @@ impl<R: Remote> Sync<'_, R> {
             let label = self.sync_label(&project_id)?;
             self.store.set_task_labels(task.id.clone(), vec![label])?;
             let empty = HashMap::new();
-            let task = self.store.task(task.id)?;
+            let task = self.store.linked_task(task.id)?;
             let keys = ["description", "priority", "type", "due", "estimate"];
             let task = self.apply(&task, &wp.fields, &keys, &empty)?;
             save_link(&self.store.connection(), &task.id, wp, &wp.fields)?;
@@ -727,7 +733,7 @@ impl<R: Remote> Sync<'_, R> {
         // Parents once every new task exists: a child may come before its parent.
         let remote_of = self.remote_of()?;
         for (task_id, wp) in made.iter().filter(|(_, wp)| wp.fields.parent.is_some()) {
-            let task = self.store.task(task_id.clone())?;
+            let task = self.store.linked_task(task_id.clone())?;
             if let Err(error) = self.apply(&task, &wp.fields, &["parent"], &remote_of) {
                 self.report.errors.push(format!("#{}: {error}", wp.id));
             }
@@ -745,7 +751,7 @@ impl<R: Remote> Sync<'_, R> {
             let Some(wp) = fetched.get(&link.remote_id) else {
                 // Deleted on the server, or no longer visible to you: the task stays, unlinked, and
                 // loses the sync label so the next sync doesn't make it again.
-                if let Ok(task) = self.store.task(link.task_id.clone()) {
+                if let Ok(task) = self.store.linked_task(link.task_id.clone()) {
                     let label = self.sync_label(&task.project_id)?;
                     let kept: Vec<String> = task.label_ids.into_iter().filter(|id| *id != label).collect();
                     self.store.set_task_labels(task.id, kept)?;
@@ -770,7 +776,7 @@ impl<R: Remote> Sync<'_, R> {
         let mut by_project: HashMap<String, Vec<(String, i64)>> = HashMap::new();
         let all = links(&self.store.connection())?;
         for link in all {
-            let Ok(task) = self.store.task(link.task_id.clone()) else { continue };
+            let Ok(task) = self.store.linked_task(link.task_id.clone()) else { continue };
             if task.archived_at.is_none() {
                 by_project.entry(task.project_id).or_default().push((task.id, link.base.status));
             }
@@ -797,7 +803,7 @@ impl<R: Remote> Sync<'_, R> {
                 let Some(named) = self.catalog.statuses.iter().find(|s| s.id == *status) else { continue };
                 let Some(lane) = board.iter().find(|l| lower(&l.name) == lower(&named.name)) else { continue };
                 // A card already in a lane that stands for its status (one you made, like "Review") stays.
-                let here = self.store.task(task_id.clone())?.lane_id;
+                let here = self.store.linked_task(task_id.clone())?.lane_id;
                 let fits = lanes.iter().find(|l| l.id == here).is_some_and(|l| {
                     !db::DEFAULT_LANES.iter().any(|(name, _)| *name == l.name)
                         && status_for_lane(l, &self.catalog) == *status
@@ -849,7 +855,7 @@ impl<R: Remote> Sync<'_, R> {
             }
             let heading = Some(root.fields.subject.trim())
                 .filter(|name| !name.is_empty() && (root.id != wp.id || parents.contains(&wp.id)));
-            let Ok(mut task) = self.store.task(link.task_id.clone()) else { continue };
+            let Ok(mut task) = self.store.linked_task(link.task_id.clone()) else { continue };
             let module = match heading {
                 Some(name) => Some(self.module_named(&task.project_id, name)?),
                 None => None,
@@ -902,7 +908,7 @@ impl<R: Remote> Sync<'_, R> {
         wp: &WorkPackage,
         remote_of: &HashMap<String, i64>,
     ) -> Result<(), CoreError> {
-        let task = self.store.task(link.task_id.clone())?;
+        let task = self.store.linked_task(link.task_id.clone())?;
         let lanes = self.store.lanes(task.project_id.clone())?;
         let view = LocalView { catalog: &self.catalog, lanes: &lanes, remote_of };
         let mut local = view.fields(&task, Some(&link.base), Some(&wp.fields));
@@ -1148,7 +1154,7 @@ pub fn status(store: &ProjectStore) -> Result<Value, CoreError> {
 }
 
 impl ProjectStore {
-    pub(crate) fn task(&self, id: String) -> Result<TaskItem, CoreError> {
+    pub(crate) fn linked_task(&self, id: String) -> Result<TaskItem, CoreError> {
         db::task(&self.connection(), &id)
     }
 }

@@ -1,6 +1,13 @@
 //! Everything that opens over the window: prompts, the work item and project forms, Settings,
 //! the Ctrl K bar, export, and import.
 
+mod connector_settings;
+
+mod question;
+
+pub(crate) mod commit;
+pub(crate) mod links;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -117,24 +124,46 @@ pub fn prompt(app: &A, title: &str, initial: &str, f: impl Fn(String) + 'static)
 
 /// The New work item form. `lane` picks the lane; without one it is the first To Do lane.
 pub fn new_task(app: &A, lane: Option<String>) {
+    task_form(app, lane, None);
+}
+
+pub fn edit_task(app: &A, id: &str) {
+    match app.store.task(id.to_string()) {
+        Ok(Some(task)) => task_form(app, Some(task.lane_id.clone()), Some(task)),
+        Ok(None) => app.error("This work item is no longer available."),
+        Err(error) => app.error(&error.to_string()),
+    }
+}
+
+fn task_form(app: &A, lane: Option<String>, base: Option<TaskItem>) {
     let (lanes, modules) = {
         let s = app.st.borrow();
-        (s.lanes.clone(), s.modules.clone())
+        (s.lanes.clone(), s.assignable_modules(base.as_ref().and_then(|t| t.module_id.as_deref())))
     };
     if lanes.is_empty() {
         app.error("Create a project first.");
         return;
     }
-    let (window, body) = modal(app, "New work item", 520);
+    let (caption, action) = if base.is_some() { ("Edit work item", "Save") } else { ("New work item", "Create") };
+    let (window, body) = modal(app, caption, 520);
     let title = gtk::Entry::new();
     title.set_placeholder_text(Some("Title"));
     body.append(&title);
     let notes = gtk::TextView::new();
-    crate::markdown::attach(&notes);
+    let copy_code = crate::markdown::attach(&notes);
+    copy_code.set_halign(gtk::Align::End);
+    body.append(&copy_code);
     notes.set_wrap_mode(gtk::WrapMode::WordChar);
     notes.add_css_class("ob-notes");
     notes.set_size_request(-1, 110);
-    body.append(&notes);
+    let scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(110)
+        .max_content_height(230)
+        .propagate_natural_height(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&notes)
+        .build();
+    body.append(&scroll);
 
     let lane_at = lane
         .and_then(|id| lanes.iter().position(|l| l.id == id))
@@ -162,15 +191,32 @@ pub fn new_task(app: &A, lane: Option<String>) {
     due.set_placeholder_text(Some("YYYY-MM-DD"));
     body.append(&field("Due date", &due));
 
+    if let Some(task) = &base {
+        title.set_text(&task.title);
+        notes.buffer().set_text(&task.notes);
+        kind_menu.set_selected(ui::KINDS.iter().position(|k| *k == task.kind).unwrap_or_default() as u32);
+        prio_menu.set_selected(ui::PRIOS.iter().position(|p| *p == task.priority).unwrap_or_default() as u32);
+        module_menu.set_selected(
+            modules.iter().position(|m| Some(&m.id) == task.module_id.as_ref()).map_or(0, |i| i + 1) as u32,
+        );
+        due.set_text(task.due_date.as_deref().unwrap_or_default());
+    }
+
     let (a, weak, title_field) = (app.clone(), window.downgrade(), title.clone());
-    let create = Rc::new(move || {
+    let save = Rc::new(move || {
         let lane = &lanes[(lane_menu.selected() as usize).min(lanes.len() - 1)];
-        let Some(created) = a.act(a.store.create_task(lane.id.clone(), title_field.text().to_string(), false)) else {
-            return;
+        let title = title_field.text().to_string();
+        let original = match &base {
+            Some(task) => task.clone(),
+            None => {
+                let Some(created) = a.act(a.store.create_task(lane.id.clone(), title.clone(), false)) else { return };
+                created
+            }
         };
         let buffer = notes.buffer();
         let due = due.text().trim().to_string();
         let edited = TaskItem {
+            title: if base.is_some() { title } else { original.title.clone() },
             notes: buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string(),
             kind: ui::KINDS[(kind_menu.selected() as usize).min(3)],
             priority: ui::PRIOS[(prio_menu.selected() as usize).min(4)],
@@ -179,20 +225,32 @@ pub fn new_task(app: &A, lane: Option<String>) {
                 .and_then(|i| modules.get(i))
                 .map(|m| m.id.clone()),
             due_date: (!due.is_empty()).then_some(due),
-            ..created.clone()
+            ..original.clone()
         };
-        // The item exists either way; a refused detail (a bad date) is shown and can be fixed in the panel.
-        if edited != created {
-            a.act(a.store.update_task(edited));
+        if base.is_some() {
+            if edited != original && a.act(a.store.update_task_from(original.clone(), edited)).is_none() {
+                return;
+            }
+            // Status is a separate store operation. Preserve an external move unless the user changed it.
+            if lane.id != original.lane_id {
+                let end = a.st.borrow().tasks.iter().filter(|t| t.lane_id == lane.id).count() as u32;
+                if a.act(a.store.move_task(original.id.clone(), lane.id.clone(), end)).is_none() {
+                    return;
+                }
+            }
+        } else {
+            if edited != original {
+                a.act(a.store.update_task(edited));
+            }
+            a.open_task(&original);
         }
-        a.open_task(&created);
         if let Some(window) = weak.upgrade() {
             window.close();
         }
     });
-    let on_enter = create.clone();
+    let on_enter = save.clone();
     title.connect_activate(move |_| on_enter());
-    body.append(&buttons(&window, "Create", move || create()));
+    body.append(&buttons(&window, action, move || save()));
     window.present();
 }
 
@@ -265,6 +323,13 @@ pub fn edit_project(app: &A, project: Option<Project>) {
     key.set_text(&draft.borrow().key);
     key.set_placeholder_text(Some("From the name, like WEB"));
     key.set_max_length(5);
+    if is_new {
+        let (a, key) = (app.clone(), key.clone());
+        name.connect_changed(move |name| {
+            let hint = a.store.suggest_project_key(name.text().to_string()).ok();
+            key.set_placeholder_text(hint.as_deref().filter(|s| !s.is_empty()).or(Some("From the name, like WEB")));
+        });
+    }
     body.append(&field("Name", &name));
     body.append(&field("Key", &key));
 
@@ -350,6 +415,71 @@ pub fn edit_project(app: &A, project: Option<Project>) {
     window.present();
 }
 
+fn repository(app: &A, project: &Project) {
+    let current = match app.store.project_repository(project.id.clone()) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(e) => return app.error(&e.to_string()),
+    };
+    let (window, body) = modal(app, &format!("Git repository · {}", project.name), 500);
+    let path = gtk::Entry::builder()
+        .text(&current)
+        .placeholder_text("Absolute path to a local Git repository")
+        .hexpand(true)
+        .build();
+    let row = ui::hbox(8);
+    row.append(&path);
+    let (weak, entry) = (window.downgrade(), path.clone());
+    row.append(&ui::text_button("Browse…", "pill", move || {
+        let entry = entry.clone();
+        gtk::FileDialog::builder().title("Choose a Git working tree").build().select_folder(
+            weak.upgrade().as_ref(),
+            gio::Cancellable::NONE,
+            move |result| {
+                if let Ok(folder) = result
+                    && let Some(dir) = folder.path()
+                    && let Some(text) = dir.to_str()
+                {
+                    entry.set_text(text);
+                }
+            },
+        );
+    }));
+    body.append(&row);
+    body.append(&ui::lbl("Clear the path and save to unlink. Files stay on disk.", "dim"));
+    let status = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(58).build();
+    body.append(&status);
+    let (a, pid, weak) = (app.clone(), project.id.clone(), window.downgrade());
+    body.append(&buttons(&window, "Save", move || {
+        let Some(win) = weak.upgrade() else { return };
+        if !win.is_sensitive() {
+            return;
+        }
+        let value = path.text().to_string();
+        if value == current {
+            win.close();
+            return;
+        }
+        win.set_sensitive(false);
+        win.set_deletable(false);
+        status.set_text("Checking repository…");
+        let (store, pid, status, a) = (a.store.clone(), pid.clone(), status.clone(), a.clone());
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || store.set_project_repository(pid, Some(value))).await;
+            win.set_sensitive(true);
+            win.set_deletable(true);
+            match result {
+                Ok(Ok(())) => {
+                    win.close();
+                    a.refresh();
+                }
+                Ok(Err(e)) => status.set_text(&e.to_string()),
+                Err(_) => status.set_text("Repository check failed."),
+            }
+        });
+    }));
+    window.present();
+}
+
 /// The one project menu, for the page header and a right-click on a project in the bottom bar.
 pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
     let mut items = Vec::new();
@@ -362,6 +492,8 @@ pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
     items.push(ui::item("Edit Theme…", move || edit_theme(&a, &p)));
     let (a, p) = (app.clone(), project.clone());
     items.push(ui::item("Project Settings…", move || edit_project(&a, Some(p.clone()))));
+    let (a, p) = (app.clone(), project.clone());
+    items.push(ui::item("Git repository…", move || repository(&a, &p)));
     let (at, count) = {
         let s = app.st.borrow();
         (s.projects.iter().position(|p| p.id == project.id).unwrap_or(0), s.projects.len())
@@ -399,6 +531,146 @@ pub fn project_items(app: &A, project: &Project) -> Vec<Item> {
         );
     }));
     items
+}
+
+fn connectors(app: &A, parent: &gtk::Window) {
+    use openboard_core::connector::app::ConnectorHub;
+
+    let (window, body) = modal(app, "Connectors", 460);
+    window.set_transient_for(Some(parent));
+    let hub = ConnectorHub::new(app.store.clone(), app.store_path.clone());
+    let rows = ui::vbox(12);
+    match hub.list() {
+        Err(error) => rows.append(&ui::wrapped(&error.to_string(), "dim", 48)),
+        Ok(list) if list.is_empty() => rows.append(&ui::wrapped(
+            "No connectors installed. Add one with openboard connector add FOLDER.",
+            "dim",
+            48,
+        )),
+        Ok(list) => {
+            for item in list {
+                let row = ui::hbox(8);
+                let details = ui::vbox(3);
+                details.set_hexpand(true);
+                let state = if item.enabled { "Enabled" } else { "Disabled" };
+                details.append(&ui::lbl(&format!("{} · {state}", item.name), "strong"));
+                let message = if item.missing.is_empty() {
+                    item.attention.clone()
+                } else {
+                    format!("Needs {}", item.missing.join(", "))
+                };
+                let status = ui::wrapped(&message, "dim small", 32);
+                status.set_visible(!message.is_empty());
+                details.append(&status);
+                row.append(&details);
+                let (a, parent, id) = (app.clone(), window.downgrade(), item.id.clone());
+                row.append(&ui::text_button("Log", "pill", move || {
+                    let Some(parent) = parent.upgrade() else { return };
+                    let hub = ConnectorHub::new(a.store.clone(), a.store_path.clone());
+                    let (dialog, content) = modal(&a, "Connector log", 560);
+                    dialog.set_transient_for(Some(&parent));
+                    content.append(&ui::wrapped("Last 64 KiB. Review for sensitive data before sharing.", "dim", 64));
+                    let view = gtk::TextView::builder()
+                        .editable(false)
+                        .monospace(true)
+                        .wrap_mode(gtk::WrapMode::WordChar)
+                        .build();
+                    let text = match hub.log(id.clone()) {
+                        Ok(text) if text.is_empty() => "No log available.".to_string(),
+                        Ok(text) => text,
+                        Err(e) => e.to_string(),
+                    };
+                    view.buffer().set_text(&text.replace('\0', "�"));
+                    content.append(&gtk::ScrolledWindow::builder().min_content_height(300).child(&view).build());
+                    dialog.present();
+                }));
+                if item.mode == "schedule" {
+                    let (a, parent, id) = (app.clone(), window.downgrade(), item.id.clone());
+                    row.append(&ui::text_button("Schedule", "pill", move || {
+                        let Some(parent) = parent.upgrade() else { return };
+                        let hub = ConnectorHub::new(a.store.clone(), a.store_path.clone());
+                        let (dialog, content) = modal(&a, "Connector schedule", 420);
+                        dialog.set_transient_for(Some(&parent));
+                        let info = match hub.list() {
+                            Ok(list) => list.into_iter().find(|c| c.id == id),
+                            Err(e) => { a.error(&e.to_string()); return; }
+                        };
+                        let Some(info) = info else { a.error("Connector no longer installed."); return };
+                        let interval = gtk::Entry::new();
+                        interval.set_text(&info.every);
+                        content.append(&field("Run every", &interval));
+                        content.append(&ui::wrapped(&format!("Leave blank for the default ({}). This saves the schedule for openboard connector serve. It does not start the service.", info.fastest), "dim", 50));
+                        let error = ui::wrapped("", "dim", 50);
+                        error.set_visible(false);
+                        content.append(&error);
+                        let (weak, key) = (dialog.downgrade(), id.clone());
+                        content.append(&buttons(&dialog, "Save", move || {
+                            let value = interval.text().trim().to_owned();
+                            match hub.set_every(key.clone(), (!value.is_empty()).then_some(value)) {
+                                Ok(()) => if let Some(dialog) = weak.upgrade() { dialog.close(); },
+                                Err(e) => { error.set_text(&e.to_string()); error.set_visible(true); }
+                            }
+                        }));
+                        dialog.present();
+                    }));
+                }
+                let run = gtk::Button::with_label("Run now");
+                let hub = hub.clone();
+                let id = item.id.clone();
+                question::render(&item, &run, &status);
+                run.set_valign(gtk::Align::Center);
+                let store = app.store_path.clone();
+                run.connect_clicked(move |button| {
+                    status.set_visible(true);
+                    if question::handle(&hub, &id, button, &status) {
+                        return;
+                    }
+                    let Ok(exe) = std::env::current_exe() else {
+                        status.set_text("Cannot locate OpenBoard.");
+                        return;
+                    };
+                    // Use the same CLI and store as the desktop app, without starting a scheduler.
+                    let process = gio::Subprocess::newv(
+                        &[
+                            exe.as_os_str(),
+                            "--store".as_ref(),
+                            store.as_ref(),
+                            "connector".as_ref(),
+                            "run".as_ref(),
+                            item.id.as_ref(),
+                        ],
+                        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+                    );
+                    let process = match process {
+                        Ok(process) => process,
+                        Err(error) => {
+                            status.set_text(&error.to_string());
+                            return;
+                        }
+                    };
+                    status.set_text("Running…");
+                    button.set_sensitive(false);
+                    let (status, button, hub, id) = (status.clone(), button.clone(), hub.clone(), id.clone());
+                    glib::spawn_future_local(async move {
+                        let ok = process.wait_check_future().await.is_ok();
+                        status.set_text(if ok { "Completed" } else { "Run failed. Check the connector log." });
+                        question::refresh(&hub, &id, &button, &status);
+                    });
+                });
+                row.append(&run);
+                rows.append(&row);
+            }
+        }
+    }
+    body.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&rows)
+            .propagate_natural_height(true)
+            .max_content_height(360)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build(),
+    );
+    window.present();
 }
 
 pub fn settings(app: &A) {
@@ -495,6 +767,41 @@ pub fn settings(app: &A) {
     let a = app.clone();
     data.append(&ui::text_button("Import…", "pill", move || import(&a)));
     body.append(&field("Data", &data));
+    let (a, parent) = (app.clone(), window.downgrade());
+    body.append(&field(
+        "Connectors",
+        &ui::text_button("Manage…", "pill", move || {
+            if let Some(parent) = parent.upgrade() {
+                connectors(&a, &parent);
+            }
+        }),
+    ));
+    let folders = ui::hbox(8);
+    for (label, folder) in [("Data folder", app.data_folder().to_owned()), ("Backups folder", app.backups())] {
+        let parent = window.downgrade();
+        folders.append(&ui::text_button(label, "pill", move || {
+            let Some(parent) = parent.upgrade() else { return };
+            if !folder.is_dir() {
+                gtk::AlertDialog::builder()
+                    .message("Folder unavailable")
+                    .detail(folder.display().to_string())
+                    .build()
+                    .show(Some(&parent));
+                return;
+            }
+            let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&folder)));
+            glib::spawn_future_local(async move {
+                if let Err(error) = launcher.launch_future(Some(&parent)).await {
+                    gtk::AlertDialog::builder()
+                        .message("Couldn’t open folder")
+                        .detail(error.to_string())
+                        .build()
+                        .show(Some(&parent));
+                }
+            });
+        }));
+    }
+    body.append(&field("Open", &folders));
     let path = ui::wrapped(&app.store_path, "dim small", 48);
     path.set_selectable(true);
     body.append(&path);
@@ -625,7 +932,7 @@ pub fn palette(app: &A) {
                         Rc::new(move || b.open_task(&task)),
                     ));
                 }
-                for module in found.modules {
+                for module in found.modules.into_iter().filter(|m| !m.archived) {
                     let b = a.clone();
                     rows.push((
                         ui::icon("cube").upcast(),
@@ -638,7 +945,8 @@ pub fn palette(app: &A) {
                     ));
                 }
             }
-            let commands: [Command; 9] = [
+            let commands: [Command; 11] = [
+                ("Work item links", "Ctrl L", links::show),
                 ("New work item", "Ctrl N", |a| new_task(a, None)),
                 ("New project", "Ctrl Shift N", |a| edit_project(a, None)),
                 ("Go to Home", "Ctrl 0", |a| a.go(View::Home)),
@@ -646,6 +954,7 @@ pub fn palette(app: &A) {
                 ("Show as List", "", |a| a.set_list(true)),
                 ("Hide or show the sidebar", "Ctrl S", |a| a.toggle_sidebar()),
                 ("Settings", "Ctrl ,", settings),
+                ("Configure connectors…", "", connector_settings::show),
                 ("Export everything…", "Ctrl Shift E", |a| export(a, None)),
                 ("Import…", "Ctrl Shift I", import),
             ];

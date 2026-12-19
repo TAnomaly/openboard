@@ -25,7 +25,7 @@ fn only_project(store: &ProjectStore) -> crate::Project {
 
 fn task_for(store: &ProjectStore, wp: i64) -> TaskItem {
     let (task_id, _) = linked_tasks(store).unwrap().into_iter().find(|(_, r)| *r == wp).unwrap();
-    store.task(task_id).unwrap()
+    store.linked_task(task_id).unwrap()
 }
 
 fn lane_named(store: &ProjectStore, project_id: &str, name: &str) -> Lane {
@@ -228,7 +228,7 @@ fn work_gone_from_the_server_leaves_the_task_unlinked() {
     server.state.borrow_mut().packages.remove(&wp);
     sync(&store, &server, &settings()).unwrap();
     assert!(linked_tasks(&store).unwrap().is_empty());
-    assert_eq!(store.task(task.id.clone()).unwrap().title, "Temporary");
+    assert_eq!(store.linked_task(task.id.clone()).unwrap().title, "Temporary");
     assert_eq!(store.task_history(task.id).unwrap()[0].new_value, "gone from the server");
 }
 
@@ -352,4 +352,38 @@ fn lanes_follow_the_server_statuses_by_name_and_order() {
     }
     assert_eq!(task_for(&store, closed).status, TaskStatus::Done);
     assert!(server.state.borrow().updates.is_empty(), "rearranging here sends nothing");
+}
+
+#[test]
+fn local_git_link_survives_remote_changes_and_stays_local() {
+    let (server, store) = (Server::new(), store());
+    let wp = server.add("Git test", new_fields());
+    sync(&store, &server, &settings()).unwrap();
+    let task = task_for(&store, wp);
+    let (repo, id) = crate::git::test_repository();
+    store.set_project_repository(task.project_id.clone(), Some(repo.clone())).unwrap();
+    store.update_task(TaskItem { commit_id: Some(id.clone()), ..task }).unwrap();
+    server.edit(wp, 2_000, |f| f.due = Some("2027-01-05".into()));
+    let report = sync(&store, &server, &settings()).unwrap();
+    assert_eq!((report.updated_here, report.updated_there), (1, 0));
+    let after = task_for(&store, wp);
+    assert_eq!(after.commit_id.as_ref(), Some(&id));
+    assert_eq!(after.due_date.as_deref(), Some("2027-01-05"));
+    assert!(server.state.borrow().updates.is_empty());
+    std::fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn local_agent_moves_are_sent_but_remote_edits_are_not_echoed() {
+    let (server, store) = (Server::new(), store());
+    let wp = server.add("Agent move", new_fields());
+    sync(&store, &server, &settings()).unwrap();
+    let task = task_for(&store, wp);
+    let done = lane_named(&store, &task.project_id, "Done");
+    store.connection().execute("UPDATE remote_task SET synced_at=0", []).unwrap();
+    store.set_actor("mcp");
+    store.move_task(task.id.clone(), done.id, 0).unwrap();
+    assert_eq!(sync(&store, &server, &settings()).unwrap().updated_there, 1);
+    assert_eq!(server.get(wp).fields.status, 12);
+    assert_eq!(sync(&store, &server, &settings()).unwrap().updated_there, 0);
 }
