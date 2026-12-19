@@ -190,6 +190,11 @@ fn task_items(app: &A, task: &TaskItem) -> Vec<Item> {
             a.act(a.store.move_task(id.clone(), lane_id.clone(), end));
         }));
     }
+    if let Some(project) = s.projects.iter().find(|p| p.id == task.project_id) {
+        let id = task_id(&project.key, task);
+        let clipboard = app.win.clipboard();
+        items.push(ui::item("Copy task ID", move || clipboard.set_text(&id)));
+    }
     let pinned = s.pins.iter().any(|p| p.kind == PinKind::Task && p.item_id == task.id);
     let (a, id) = (app.clone(), task.id.clone());
     items.push(ui::item(if pinned { "Unpin" } else { "Pin to sidebar" }, move || {
@@ -222,7 +227,7 @@ fn task_items(app: &A, task: &TaskItem) -> Vec<Item> {
     items
 }
 
-fn task_id(key: &str, task: &TaskItem) -> String {
+pub(crate) fn task_id(key: &str, task: &TaskItem) -> String {
     format!("{key}-{}", task.number)
 }
 

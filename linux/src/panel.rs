@@ -186,7 +186,11 @@ pub fn build(app: &A) {
         crumb.append(&ui::lbl(&project.name, "small strong"));
     }
     crumb.append(&ui::glyph(Glyph::Icon("chevron"), 10));
-    crumb.append(&ui::lbl(&format!("{}-{}", what.key, task.number), "small strong"));
+    let number = crate::pages::task_id(&what.key, &task);
+    let clipboard = app.win.clipboard();
+    crumb.append(&ui::button(&ui::lbl(&number, "small strong"), "bare", "Copy task ID", move || {
+        clipboard.set_text(&number);
+    }));
     body.append(&crumb);
 
     let title_field = gtk::Entry::new();
