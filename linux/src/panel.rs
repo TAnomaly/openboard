@@ -319,8 +319,8 @@ pub fn build(app: &A) {
         let due = gtk::Entry::new();
         due.set_text(task.due_date.as_deref().unwrap_or(""));
         due.set_placeholder_text(Some("YYYY-MM-DD"));
-        due.set_max_width_chars(11);
-        due.set_width_chars(11);
+        due.set_max_width_chars(14);
+        due.set_width_chars(14);
         due.set_valign(gtk::Align::Center);
         let save_due = {
             let (a, tid) = (app.clone(), id.clone());
@@ -335,7 +335,40 @@ pub fn build(app: &A) {
         let field = due.clone();
         focus.connect_leave(move |_| save_due(&field));
         due.add_controller(focus);
-        body.append(&prop("calendar", "Due date", &due));
+        let date_row = ui::hbox(4);
+        date_row.append(&due);
+        let calendar = gtk::Calendar::new();
+        let picker = ui::vbox(6);
+        picker.append(&calendar);
+        let pop = gtk::Popover::new();
+        pop.set_child(Some(&picker));
+        let field = due.clone();
+        let grid = calendar.clone();
+        pop.connect_show(move |_| {
+            if let Some(day) = ui::parse_day(&field.text()).or_else(|| ui::parse_day(&ui::today())) {
+                grid.select_day(&day);
+            }
+        });
+        let actions = ui::hbox(6);
+        for label in ["Clear", "Today", "Apply"] {
+            let (a, tid, grid, popup) = (app.clone(), id.clone(), calendar.clone(), pop.downgrade());
+            actions.append(&ui::text_button(label, "pill", move || {
+                let date = match label {
+                    "Clear" => None,
+                    "Today" => Some(ui::today()),
+                    _ => Some(grid.date().format("%Y-%m-%d").unwrap().to_string()),
+                };
+                if let Some(pop) = popup.upgrade() {
+                    pop.popdown();
+                }
+                a.edit_task(&tid, |t| t.due_date = date);
+            }));
+        }
+        picker.append(&actions);
+        let button = gtk::MenuButton::builder().tooltip_text("Choose due date").popover(&pop).build();
+        button.set_child(Some(&ui::icon("calendar")));
+        date_row.append(&button);
+        body.append(&prop("calendar", "Due date", &date_row));
 
         let mut module_names = vec!["None"];
         module_names.extend(what.modules.iter().map(|m| m.name.as_str()));
